@@ -4,7 +4,7 @@
 
 My Secret Message lets two people exchange short private messages protected by a one-time pad, the only cipher that can't be broken by any amount of computing power. The two of you share a vault of random pad material and leave encrypted messages for each other in a Posteo mailbox you both use. Every message uses up one pad and is authenticated, so it can't be read or changed by anyone else.
 
-It is part of the "My" family of free utilities from Michael Lines. Unlike the others, it is not a hosted web app: it runs in [Pythonista 3](https://apps.apple.com/app/pythonista-3/id1085978097) on your iPad.
+It is part of the "My" family of free utilities from [Michael Lines](https://michaellines.fyi/tools). Unlike the others, it is not a hosted web app: it runs in [Pythonista 3](https://apps.apple.com/app/pythonista-3/id1085978097) on your iPad.
 
 Formerly called **Letterbox**. Some file and folder names still use that name so existing vaults keep working (see [Legacy identifiers](TECHNICAL_OVERVIEW.md#legacy-identifiers)).
 
