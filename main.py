@@ -1,11 +1,15 @@
 # ---------------------------------------------------------------------------
-# Letterbox v3.1.0
+# My Secret Message v4.0.0
 # main.py -- Entry point, UI helpers, top-level menu, session_store integration
 # ---------------------------------------------------------------------------
 #
 # Change Control
 # 2026-05-09  M.Lines   v3.1.0  Initial release. See README.md and CHANGELOG.md.
 # 2026-05-09  M.Lines   v3.2.0  Passphrase strength enforcement added.
+# 2026-12-12  M.Lines   v4.0.0  Renamed My Secret Message (formerly Letterbox);
+#                               session cleared at every launch; the menu no longer
+#                               decrypts the whole vault just to show its ID;
+#                               disclaimer agreement on a first run is recorded.
 import os
 import sys
 import textwrap
@@ -13,7 +17,7 @@ import time
 from pathlib import Path
 
 import session_store
-from core.constants import APP_VERSION
+from core.constants import APP_NAME, APP_VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +125,8 @@ class UI:
 def get_data_dir():
     if is_pythonista():
         base = Path(os.path.expanduser("~/Documents"))
+        # "letterbox" is the app's original name, kept so existing data is
+        # found (see Legacy identifiers in TECHNICAL_OVERVIEW.md).
         path = base / "letterbox"
         path.mkdir(parents=True, exist_ok=True)
         return path
@@ -141,7 +147,7 @@ def get_data_dir():
 def _check_platform():
     if not is_pythonista():
         print()
-        print("  WARNING: Letterbox is designed for iPad / Pythonista 3.")
+        print(f"  WARNING: {APP_NAME} is designed for iPad / Pythonista 3.")
         print("  Running on another platform reduces security guarantees.")
         print("  iOS sandbox, filesystem encryption, and keylogger")
         print("  protection are not available on this platform.")
@@ -168,11 +174,16 @@ def _show_disclaimer(config_path, ui):
         print("  Goodbye.")
         print()
         sys.exit(0)
+    _record_agreement(config_path)
+
+
+def _record_agreement(config_path):
+    from store.config import record_disclaimer_agreed
     if config_path.exists():
         try:
             record_disclaimer_agreed(config_path)
         except Exception:
-            pass
+            pass   # only means the disclaimer is shown again next launch
 
 
 # ---------------------------------------------------------------------------
@@ -182,28 +193,28 @@ def _show_disclaimer(config_path, ui):
 def main():
     from store.config import config_exists, has_agreed_disclaimer
 
-    print(f"\n  Letterbox v{APP_VERSION}")
+    # Pythonista can keep modules loaded between runs: start every run locked.
+    session_store.clear()
+
+    print(f"\n  {APP_NAME} v{APP_VERSION}")
     _check_platform()
 
     data_dir    = get_data_dir()
     config_path = data_dir / "config.dat"
     ui          = UI()
 
+    agreed_this_run = False
     if not has_agreed_disclaimer(config_path):
         _show_disclaimer(config_path, ui)
+        agreed_this_run = True
 
     while True:
-        ui.box("LETTERBOX")
-        print("  Secure OTP Correspondence".center(ui.BOX_WIDTH + 2))
-        # Show version and vault ID if vault exists
-        vault_path = data_dir / "vault.dat"
-        if vault_path.exists() and session_store.is_set():
-            try:
-                from store.vault import load_vault
-                _v = load_vault(vault_path, session_store.get_passphrase())
-                print(f"  v{APP_VERSION} · {_v.bundle_id:08x}".center(ui.BOX_WIDTH + 2))
-            except Exception:
-                print(f"  v{APP_VERSION}".center(ui.BOX_WIDTH + 2))
+        ui.box(APP_NAME.upper())
+        print("  Secure one-time-pad messages".center(ui.BOX_WIDTH + 2))
+        # Show the vault ID once this run has unlocked it
+        bundle_id = session_store.get_bundle_id()
+        if bundle_id is not None and (data_dir / "vault.dat").exists():
+            print(f"  v{APP_VERSION} · {bundle_id:08x}".center(ui.BOX_WIDTH + 2))
         else:
             print(f"  v{APP_VERSION}".center(ui.BOX_WIDTH + 2))
         print()
@@ -221,6 +232,11 @@ def main():
         if choice == "1":
             import credentials_ui
             credentials_ui.run(data_dir, ui)
+            # On a first run config.dat only exists after setup, so the
+            # agreement given at launch is recorded now (v3 showed the
+            # disclaimer again on the next launch).
+            if agreed_this_run and not has_agreed_disclaimer(config_path):
+                _record_agreement(config_path)
 
         elif choice == "2":
             import vault_ui

@@ -17,6 +17,11 @@
 #   the pad is wasted. This is correct and safe.
 #   Reusing a pad is catastrophic and must never happen.
 #
+#   Pad bytes are erased (overwritten with random data) in the vault
+#   as soon as they are taken: when a send pad is reserved, and when a
+#   received message is confirmed. A later copy of the vault therefore
+#   cannot decrypt any message already sent or received.
+#
 # Pad assignment is stored in vault.send_pads (a set of pad IDs).
 # The assignment is random -- no fixed range split.
 # vault.send_pads contains the IDs this party sends with.
@@ -29,6 +34,8 @@
 # ---------------------------------------------------------------------------
 # 2026-05-02  M.Lines   Initial version
 # 2026-05-09  M.Lines   v3.1.0: make_subject_token, recover_pad_id, lookup_receive_pad_v3 added for v3
+# 2026-12-12  M.Lines   v4.0.0: pads erased on reserve (send) and on confirm (receive);
+#                               v3 left received pads intact
 # ---------------------------------------------------------------------------
 
 import hashlib
@@ -129,10 +136,13 @@ def reserve_send_pad(vault: VaultData) -> tuple:
         PadExhaustedError if no send pads remain
     """
     pad_id    = vault.pick_unused_send_pad()
-    pad_bytes = vault.get_pad(pad_id)
+    pad_bytes = vault.get_pad(pad_id)      # a copy
 
-    # Mark used BEFORE returning. The caller must save the vault.
+    # Mark used and erase BEFORE returning. The caller must save the
+    # vault before transmitting, so the stored vault never again holds
+    # this pad's bytes.
     vault.mark_used(pad_id)
+    vault.erase_pad(pad_id)
 
     return pad_id, pad_bytes
 
@@ -255,10 +265,11 @@ def confirm_pad_used(
     vault:  VaultData,
 ) -> None:
     """
-    Mark a receive-side pad as used after successful decryption.
+    Mark a receive-side pad as used, and erase its bytes, after
+    successful authentication and decryption.
 
-    Called after lookup_receive_pad() returns successfully and
-    the message has been decrypted and verified. The vault must
+    Called after lookup_receive_pad_v3() returns successfully and
+    the message has been verified and decrypted. The vault must
     be saved to disk after this call.
 
     Args:
@@ -270,6 +281,7 @@ def confirm_pad_used(
         (should not happen if lookup_receive_pad was called first)
     """
     vault.mark_used(pad_id)
+    vault.erase_pad(pad_id)
 
 
 # ---------------------------------------------------------------------------

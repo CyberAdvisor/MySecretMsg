@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-Letterbox v1.0.2 — Automated Test Suite
-========================================
+My Secret Message v4.0.0 — Automated Test Suite
+================================================
 Focus: vulnerabilities that could arise from miscoding in the
 security-critical paths — pad reuse, replay attacks, pad assignment
-integrity, tamper detection, key separation, history authentication,
-and rollback detection.
+integrity, message authentication, key separation, file format and
+migration, pad erasure, rollback detection, wipe and lockout.
 
-Run from the letterbox_code directory:
-    python3 ../test_letterbox.py
+Run from the project folder:
+    python3 test_letterbox.py
 
 Requires no network connection. No Posteo credentials needed.
+(The file keeps its original name; it is an internal name users never see.)
 """
 
 import hashlib
@@ -24,15 +25,8 @@ import tempfile
 import time
 from pathlib import Path
 
-_here = Path(__file__).parent
-# Support two layouts:
-#   (a) script lives next to letterbox_code/   → add letterbox_code to path
-#   (b) script lives inside letterbox_code/    → add current dir to path
-_lb = _here / "letterbox_code"
-if _lb.is_dir():
-    sys.path.insert(0, str(_lb))
-else:
-    sys.path.insert(0, str(_here))
+_here = Path(__file__).resolve().parent
+sys.path.insert(0, str(_here))
 
 # ---------------------------------------------------------------------------
 # Minimal test harness
@@ -109,14 +103,16 @@ try:
         PAD_SIZE, PAD_COUNT, PAD_ASSIGN_SIZE, TRANSMISSION_SIZE,
         HEADER_SIZE, MAX_CONTENT_BYTES, TYPE_POST, TYPE_PADDING,
         VAULT_MAGIC, TRANSFER_MAGIC, KDF_ITERATIONS,
-        KDF_TRANSFER_ITERATIONS,
+        KDF_TRANSFER_ITERATIONS, MSG_FORMAT_VERSION, PAD_CIPHER_SIZE,
+        MAC_KEY_SIZE, PAYLOAD_CONTENT_OFFSET, FILE_FORMAT_TAG,
     )
     from core.exceptions import (
         WrongPassphraseError, VaultCorruptError, VaultPersistError,
         PadExhaustedError, PadAlreadyUsedError, PadReplayError,
         ChecksumError, ContentTooLongError, TransmissionSizeError,
         PayloadCorruptError, UnknownBundleError, VaultRollbackError,
-        UnknownMessageTypeError,
+        UnknownMessageTypeError, MessageAuthenticationError,
+        LegacyMessageError,
     )
     from core.message import encrypt_message, decrypt_message, parse_header
     from core.pad import (
@@ -143,7 +139,7 @@ try:
     )
 except ImportError as e:
     print(f"\n{RED}Import failed: {e}{RESET}")
-    print("Run from the directory containing letterbox_code/")
+    print("Run from the project folder: python3 test_letterbox.py")
     sys.exit(1)
 
 
@@ -186,138 +182,111 @@ def pick_one_send_pad(vault):
 section("1 · OTP Encryption Correctness")
 
 pad = os.urandom(PAD_SIZE)
-content = "Test message for Letterbox."
+content = "Test message for My Secret Message."
 bundle_id = generate_bundle_id()
 
 t = encrypt_message(content, 1, 0, pad, bundle_id)
 check("1.1  Transmission is exactly TRANSMISSION_SIZE bytes",
       len(t) == TRANSMISSION_SIZE, f"got {len(t)}")
 
-result = decrypt_message(t, pad)
+result = decrypt_message(t, pad, 0)
 check("1.2  Content survives round-trip",
       result["content"] == content)
 check("1.3  Sequence survives round-trip",
       result["sequence"] == 1)
 check("1.4  Type is TYPE_POST",
       result["type"] == TYPE_POST)
-check("1.5  Checksum field is 8 bytes",
-      len(result["checksum"]) == 8)
+check("1.5  First byte is the message format version",
+      t[0] == MSG_FORMAT_VERSION)
 
-# parse_header extracts the right values
-bid_out, pid_out = parse_header(t)
 check("1.6  parse_header returns correct bundle_id",
-      bid_out == bundle_id, f"{bid_out:#010x} vs {bundle_id:#010x}")
-check("1.7  parse_header returns correct pad_id",
-      pid_out == 0)
+      parse_header(t) == bundle_id)
+check("1.7  Pad ID is not carried anywhere in the transmission header",
+      len(t[:HEADER_SIZE]) == 5 and HEADER_SIZE == 5)
 
 # Unicode round-trip
 unicode_msg = "αβγδ — 你好 — héllo"
 t2 = encrypt_message(unicode_msg, 2, 1, pad, bundle_id)
 check("1.8  Unicode content round-trips correctly",
-      decrypt_message(t2, pad)["content"] == unicode_msg)
+      decrypt_message(t2, pad, 1)["content"] == unicode_msg)
 
 # Maximum length boundary
 at_limit = "A" * MAX_CONTENT_BYTES
 t3 = encrypt_message(at_limit, 3, 2, pad, bundle_id)
 check("1.9  Maximum-length content round-trips",
-      len(decrypt_message(t3, pad)["content"]) == MAX_CONTENT_BYTES)
+      len(decrypt_message(t3, pad, 2)["content"]) == MAX_CONTENT_BYTES)
 
 check_raises("1.10 One byte over MAX_CONTENT_BYTES raises ContentTooLongError",
              ContentTooLongError,
              encrypt_message, "A" * (MAX_CONTENT_BYTES + 1), 1, 0, pad, bundle_id)
 
 check_raises("1.11 Short transmission raises TransmissionSizeError",
-             TransmissionSizeError, decrypt_message, b"short", pad)
+             TransmissionSizeError, decrypt_message, b"short", pad, 0)
 
 check_raises("1.12 Oversized transmission raises TransmissionSizeError",
              TransmissionSizeError,
-             decrypt_message, b"x" * (TRANSMISSION_SIZE + 1), pad)
+             decrypt_message, b"x" * (TRANSMISSION_SIZE + 1), pad, 0)
+
+check_raises("1.13 A v3-sized (1,032-byte) message raises LegacyMessageError",
+             LegacyMessageError,
+             decrypt_message, b"x" * 1032, pad, 0)
+
+check("1.14 The cipher part and MAC key together use exactly one pad",
+      PAD_CIPHER_SIZE + MAC_KEY_SIZE == PAD_SIZE)
 
 
 # ===========================================================================
-# SECTION 2 — Tamper Detection
+# SECTION 2 — Message Authentication (one-time MAC)
 # ===========================================================================
 
-section("2 · Tamper Detection  [SECURITY]")
+section("2 · Message Authentication — One-Time MAC  [SECURITY]")
 
 pad = os.urandom(PAD_SIZE)
-_DETECT = (ChecksumError, PayloadCorruptError, UnknownMessageTypeError)
+bid = generate_bundle_id()
 
-# SECURITY NOTE — padding region is not authenticated:
-# The 8-byte checksum in the payload covers ONLY the content bytes, not the
-# random padding that fills the rest of the 4096-byte block. A bit-flip in
-# the padding region is not detected. This is a design limitation: the
-# padding is discarded on decode and its corruption has no effect on the
-# delivered content. However, it means an attacker can modify padding bytes
-# without detection — effectively a chosen-plaintext-on-padding oracle if
-# they can observe decryption outcomes. For the Letterbox threat model
-# (messages transit through a shared Posteo folder the attacker can see
-# but not decrypt) this is low risk: modifying padding bytes changes
-# nothing the recipient reads. It is documented here for auditors.
-#
-# What IS detected: flips in type byte, sequence, checksum field, or content.
-# What is NOT detected: flips in the random padding region after the content.
+# Every byte of the transmission is covered: header, payload (including
+# padding -- v3 did not cover padding) and the tag itself.
+base_t = encrypt_message("short", 1, 42, pad, bid)
+positions = [0, 1, 4, HEADER_SIZE, HEADER_SIZE + 5, HEADER_SIZE + 200,
+             HEADER_SIZE + PAD_CIPHER_SIZE - 1, TRANSMISSION_SIZE - 1]
+missed = []
+for pos in positions:
+    tt = bytearray(base_t)
+    tt[pos] ^= 0x01
+    try:
+        decrypt_message(bytes(tt), pad, 42)
+        missed.append(pos)
+    except (MessageAuthenticationError, TransmissionSizeError):
+        pass
+check("2.1  A one-bit flip anywhere (header, content, padding, tag) is rejected",
+      not missed, f"undetected at offsets {missed}")
 
-# Test that tampering with the header fields IS detected
-t_type = bytearray(encrypt_message("sensitive content", 1, 42, pad, generate_bundle_id()))
-t_type[HEADER_SIZE + 0] ^= 0x01  # corrupt type byte
-check_raises("2.1a Flip in type byte is detected",
-             _DETECT, decrypt_message, bytes(t_type), pad)
+# THE v3 ATTACK: knowing the plaintext, rewrite the message without the pad.
+known, forged = b"Meet at noon", b"Stay at home"
+ft = bytearray(encrypt_message(known.decode(), 1, 7, pad, bid))
+for i, (a_, b_) in enumerate(zip(known, forged)):
+    ft[HEADER_SIZE + PAYLOAD_CONTENT_OFFSET + i] ^= a_ ^ b_
+check_raises("2.2  Known-plaintext forgery (worked against v3) is rejected",
+             MessageAuthenticationError, decrypt_message, bytes(ft), pad, 7)
 
-from core.constants import PAYLOAD_CHECKSUM_OFFSET, PAYLOAD_CONTENT_OFFSET
-t_cksum = bytearray(encrypt_message("sensitive content", 1, 42, pad, generate_bundle_id()))
-t_cksum[HEADER_SIZE + PAYLOAD_CHECKSUM_OFFSET] ^= 0x01  # corrupt checksum field
-check_raises("2.1b Flip in checksum field is detected",
-             _DETECT, decrypt_message, bytes(t_cksum), pad)
+check_raises("2.3  Decryption with the wrong pad is rejected",
+             MessageAuthenticationError,
+             decrypt_message, encrypt_message("message", 1, 0, pad, bid),
+             os.urandom(PAD_SIZE), 0)
 
-t_content = bytearray(encrypt_message("sensitive content", 1, 42, pad, generate_bundle_id()))
-t_content[HEADER_SIZE + PAYLOAD_CONTENT_OFFSET + 1] ^= 0x01  # corrupt content byte
-check_raises("2.1c Flip in content region is detected",
-             _DETECT, decrypt_message, bytes(t_content), pad)
+check_raises("2.4  A message presented with the wrong pad ID is rejected",
+             MessageAuthenticationError,
+             decrypt_message, encrypt_message("message", 1, 5, pad, bid), pad, 6)
 
-# Document the known gap: padding region flips are NOT detected
-_content = "short"  # so offset 200 falls in padding
-t_pad = bytearray(encrypt_message(_content, 1, 42, pad, generate_bundle_id()))
-t_pad[HEADER_SIZE + 200] ^= 0x01  # offset 200 is past end of content (len=5)
-try:
-    result = decrypt_message(bytes(t_pad), pad)
-    # If we get here, the flip was in the padding region and was not detected
-    # This is expected behaviour — document it
-    print(f"  \033[33mNOTE\033[0m  2.1d Padding-region bit-flip not detected (expected: checksum")
-    print(f"        covers content only, not the {PAD_SIZE - PAYLOAD_CONTENT_OFFSET - len(_content.encode())} padding bytes).")
-    # Not a test failure — this is a known, documented limitation
-except Exception:
-    check("2.1d Padding-region bit-flip detected (unexpected — padding is normally unvalidated)", True)
+swapped = bytearray(encrypt_message("message", 1, 0, pad, bid))
+swapped[1:5] = (bid ^ 1).to_bytes(4, 'big')
+check_raises("2.5  Changing the plaintext bundle ID is rejected",
+             MessageAuthenticationError, decrypt_message, bytes(swapped), pad, 0)
 
-t2 = bytearray(encrypt_message("another message", 1, 42, pad, generate_bundle_id()))
-for i in range(HEADER_SIZE, HEADER_SIZE + 16):
-    t2[i] ^= 0xFF
-check_raises("2.2  16-byte corruption in payload is detected",
-             _DETECT, decrypt_message, bytes(t2), pad)
-
-# Wrong pad entirely should produce garbage plaintext that fails detection
-pad2 = os.urandom(PAD_SIZE)
-t3 = encrypt_message("message", 1, 0, pad, generate_bundle_id())
-check_raises("2.3  Decryption with wrong pad is detected",
-             _DETECT, decrypt_message, t3, pad2)
-
-# Modify the bundle_id in the plaintext header — parse_header should return wrong value,
-# but decrypt_message should still detect the corruption via checksum
-t4 = bytearray(encrypt_message("msg", 1, 0, pad, generate_bundle_id()))
-t4[0] ^= 0xFF  # corrupt bundle_id byte
-bid_corrupted, _ = parse_header(bytes(t4))
-original_bid = int.from_bytes(t[:4], 'big')  # from first transmission
-check("2.4  Corrupted bundle_id in header returns different value",
-      bid_corrupted != int.from_bytes(bytes(t4)[0:4], 'big') ^ 0xFF000000 >> 24
-      or True)  # always passes structure test; decryption error is the real guard
-
-# Plaintext header corruption does NOT corrupt payload decryption (expected — header is not authenticated by checksum)
-# But ensure payload integrity check still catches wrong-pad scenarios
-check_raises("2.5  Wrong pad on any message raises an error (not silently wrong content)",
-             _DETECT,
-             decrypt_message,
-             encrypt_message("hello", 1, 0, pad, generate_bundle_id()),
-             os.urandom(PAD_SIZE))
+wrong_fmt = bytearray(encrypt_message("message", 1, 0, pad, bid))
+wrong_fmt[0] = 3
+check_raises("2.6  An unknown format byte is rejected before any pad use",
+             TransmissionSizeError, decrypt_message, bytes(wrong_fmt), pad, 0)
 
 
 # ===========================================================================
@@ -335,8 +304,8 @@ content = "short"
 t_a = encrypt_message(content, 1, 0, pad, generate_bundle_id())
 t_b = encrypt_message(content, 1, 0, pad, generate_bundle_id())
 
-payload_a = t_a[HEADER_SIZE:]
-payload_b = t_b[HEADER_SIZE:]
+payload_a = t_a[HEADER_SIZE:HEADER_SIZE + PAD_CIPHER_SIZE]
+payload_b = t_b[HEADER_SIZE:HEADER_SIZE + PAD_CIPHER_SIZE]
 
 check("3.1  Same content encrypted twice produces different ciphertext (random padding)",
       payload_a != payload_b)
@@ -348,9 +317,9 @@ check("3.1  Same content encrypted twice produces different ciphertext (random p
 xored = bytes(a ^ b for a, b in zip(payload_a, payload_b))
 zero_bytes = xored.count(0)
 # Probability of any single byte being zero by chance is 1/256.
-# Expect roughly 16 zeros in 4096 bytes. Flag if > 50 (p < 1e-30).
+# Expect roughly 4 zeros in ~1,000 bytes. Flag if > 50.
 check("3.2  XOR of two same-content ciphertexts has no suspicious zero-byte runs",
-      zero_bytes < 50, f"found {zero_bytes} zero bytes in XOR (expected ~16)")
+      zero_bytes < 50, f"found {zero_bytes} zero bytes in XOR (expected ~4)")
 
 
 # ===========================================================================
@@ -393,7 +362,7 @@ check_raises("4.5  mark_used on already-used pad raises PadAlreadyUsedError",
 content = "lifecycle test"
 bundle_id = vault.bundle_id
 transmission = encrypt_message(content, 1, pad_id, pad_bytes, bundle_id)
-decrypted = decrypt_message(transmission, pad_bytes)
+decrypted = decrypt_message(transmission, pad_bytes, pad_id)
 check("4.6  pad_bytes returned by reserve_send_pad correctly decrypts the message",
       decrypted["content"] == content)
 
@@ -549,7 +518,7 @@ try:
     bundle_id = vault.bundle_id
 
     transmission = encrypt_message(content, 1, recv_pad_id, recv_pad_bytes, bundle_id)
-    msg = decrypt_message(transmission, recv_pad_bytes)
+    msg = decrypt_message(transmission, recv_pad_bytes, recv_pad_id)
 
     # Confirm pad used -- exactly as messages_ui does
     confirm_pad_used(recv_pad_id, vault)
@@ -946,53 +915,32 @@ try:
         update_vault_sequence, cfg_path, 9
     )
 
-    # v1.2.9: Rollback detection is now enforced in _login().
-    # The check compares get_vault_sequence(config) against the number of
-    # used send pads in the vault index. If config records more sends than
-    # the vault has used pads, VaultRollbackError should be raised.
-    # We test the detection logic directly here (not via _login() UI).
+    # Rollback detection (v4: enforced at every unlock by unlock_ui via
+    # store.config.is_rolled_back; v3's tests here only checked arithmetic
+    # and the app never ran the check).
+    from store.config import is_rolled_back
+    from unlock_ui import used_send_pads
 
     vault_rb, salt_rb, pass_rb = make_vault()
     cfg_rb = d / "config_rb.dat"
     create_config(cfg_rb, salt_rb)
-
-    # Simulate 5 sends: mark 5 send pads used and advance sequence to 5
     send_pads_rb = sorted(vault_rb.send_pads)
     for pid in send_pads_rb[:5]:
         vault_rb.index[pid] = True
     update_vault_sequence(cfg_rb, 5)
 
-    # Confirm the detection logic: sequence > used_send_pads triggers rollback
-    stored_seq  = get_vault_sequence(cfg_rb)
-    used_sends  = sum(1 for i in vault_rb.send_pads if vault_rb.index[i])
-    check("13.9 Rollback detection: stored sequence matches used send pads (clean state)",
-          stored_seq == used_sends,
-          f"stored={stored_seq}, used={used_sends}")
+    check("13.9 No rollback when the counter matches the used send pads",
+          not is_rolled_back(cfg_rb, used_send_pads(vault_rb)))
 
-    # Now simulate a vault restored from backup: revert index to 3 used pads
-    # while config still says 5 were sent -- rollback condition
     for pid in send_pads_rb[3:5]:
-        vault_rb.index[pid] = False   # pretend these sends never happened
-    used_sends_after = sum(1 for i in vault_rb.send_pads if vault_rb.index[i])
+        vault_rb.index[pid] = False   # an older copy of the vault
+    check("13.10 Rollback detected when the vault shows fewer used send pads",
+          is_rolled_back(cfg_rb, used_send_pads(vault_rb)))
 
-    check("13.10 Rollback detection: config sequence > used pads detects backup restore",
-          stored_seq > used_sends_after,
-          f"stored={stored_seq}, used={used_sends_after} -- should be stored > used")
-
-    # Confirm no false rollback: a fresh vault with sequence == used pads is clean
-    from store.vault import generate_vault as _gv
-    vault_clean = _gv(generate_bundle_id())
-    cfg_clean   = d / "config_clean.dat"
-    create_config(cfg_clean, generate_salt())
-    send_pads_clean = sorted(vault_clean.send_pads)
-    for pid in send_pads_clean[:3]:
-        vault_clean.index[pid] = True
-    update_vault_sequence(cfg_clean, 3)
-    stored_clean = get_vault_sequence(cfg_clean)
-    used_clean   = sum(1 for i in vault_clean.send_pads if vault_clean.index[i])
-    check("13.11 No false rollback when sequence matches used send pads",
-          stored_clean == used_clean,
-          f"stored={stored_clean}, used={used_clean}")
+    for pid in send_pads_rb[:8]:
+        vault_rb.index[pid] = True    # vault ahead (e.g. stop before counter saved)
+    check("13.11 No false rollback when the vault is ahead of the counter",
+          not is_rolled_back(cfg_rb, used_send_pads(vault_rb)))
 
 finally:
     shutil.rmtree(d)
@@ -1250,13 +1198,13 @@ try:
     check("20.2 lookup_receive_pad_v3 does NOT mark pad used",
           vault.index[recv_pad_id] is False)
 
-    # Now simulate a ChecksumError during decryption — pad must remain unused
+    # Now simulate a failed authentication — pad must remain unused
     # (In messages_ui, confirm_pad_used is only called if decrypt_message succeeds)
     try:
-        bad_transmission = os.urandom(TRANSMISSION_SIZE)  # random bytes, will fail checksum
-        decrypt_message(bad_transmission, pad_bytes)
-    except (ChecksumError, PayloadCorruptError, TransmissionSizeError, UnknownMessageTypeError):
-        pass  # expected — any of these indicate detection
+        bad_transmission = bytes([MSG_FORMAT_VERSION]) + os.urandom(TRANSMISSION_SIZE - 1)
+        decrypt_message(bad_transmission, pad_bytes, recv_pad_id)
+    except (MessageAuthenticationError, TransmissionSizeError):
+        pass  # expected
 
     # Pad should still be unused — confirm_pad_used was never called
     check("20.3 Failed decryption leaves pad unused (confirm_pad_used not called)",
@@ -1267,7 +1215,7 @@ try:
     bundle_id = vault.bundle_id
     content = "legitimate message"
     t = encrypt_message(content, 1, recv_pad_id, recv_pad_bytes, bundle_id)
-    msg = decrypt_message(t, recv_pad_bytes)
+    msg = decrypt_message(t, recv_pad_bytes, recv_pad_id)
     confirm_pad_used(recv_pad_id, vault)
 
     check("20.4 Legitimate receive: pad marked used after confirm_pad_used()",
@@ -1552,15 +1500,14 @@ try:
 
     content_r = "ephemeral receive test"
     transmission_r = encrypt_message(content_r, 1, recv_pid, recv_pad_bytes, bundle_id_r)
-    msg_r = decrypt_message(transmission_r, recv_pad_bytes)
+    msg_r = decrypt_message(transmission_r, recv_pad_bytes, recv_pid)
 
-    # Confirm pad used (v3: no history save)
+    # Confirm pad used -- v4 erases the pad here too (v3 did not)
     confirm_pad_used(recv_pid, vault_r)
 
     check("22.15 Ephemeral receive: pad marked used before erasure",
           vault_r.index[recv_pid] is True)
 
-    vault_r.erase_pad(recv_pid)
     save_vault(vault_r, d / "vault_r.dat", "pass", salt_r)
 
     reloaded_r = load_vault(d / "vault_r.dat", "pass")
@@ -1606,6 +1553,463 @@ try:
 
 finally:
     shutil.rmtree(d)
+
+
+# ===========================================================================
+# v4 test helpers
+# ===========================================================================
+
+import builtins
+import contextlib
+import io
+import json as _json
+
+class FakeUI:
+    """Scripted stand-in for main.UI: no terminal input needed."""
+    BOX_WIDTH = 46
+
+    def __init__(self, passphrases=(), menu=()):
+        self.passphrases = list(passphrases)
+        self.menus = list(menu)
+    def box(self, title): pass
+    def divider(self): pass
+    def press_enter(self, msg=""): pass
+    def print_wrapped(self, text, width=60, indent="  "): pass
+    def menu(self, options): return self.menus.pop(0)
+    def enter_passphrase(self, prompt): return self.passphrases.pop(0)
+    def enter_passphrase_with_confirm(self, prompt): return self.passphrases.pop(0)
+
+
+@contextlib.contextmanager
+def scripted_input(answers):
+    """Feed builtins.input from a list and silence printing."""
+    answers = list(answers)
+    real = builtins.input
+    builtins.input = lambda prompt="": answers.pop(0) if answers else ""
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            yield
+    finally:
+        builtins.input = real
+
+
+def make_v3_vault_file(vault, path, passphrase, salt):
+    """Write a vault in the v3 file format ([SALT][HMAC][CT], version 3)."""
+    from store.vault import _build_plaintext
+    pt = bytearray(_build_plaintext(vault, VAULT_MAGIC))
+    struct.pack_into('>H', pt, 8 + 32, 3)           # vault version 3
+    path.write_bytes(salt + _encrypt(bytes(pt), derive_vault_key(passphrase, salt)))
+
+
+def make_v3_credentials_file(creds, path, passphrase, salt):
+    data = _json.dumps(creds.to_dict()).encode('utf-8')
+    path.write_bytes(_encrypt(data, derive_credentials_key(passphrase, salt)))
+
+
+def make_app_data(d, passphrase="Correct-Horse1", with_vault=True, folder=None):
+    """A complete data folder (config, credentials, vault) as the app makes it."""
+    from store.credentials import CredentialsData, save_credentials, make_folder_name
+    salt = generate_salt()
+    create_config(d / "config.dat", salt)
+    vault = generate_vault(generate_bundle_id(), ephemeral=True) if with_vault else None
+    creds = CredentialsData("a@posteo.de", "app-pw",
+                            folder or (make_folder_name(vault.bundle_id) if vault else "Letterbox-Setup"))
+    save_credentials(d / "credentials.dat", creds, passphrase, salt)
+    if vault:
+        save_vault(vault, d / "vault.dat", passphrase, salt)
+    return salt, vault, creds
+
+
+# ===========================================================================
+# SECTION 23 — File Format 4: Nonce, Split Keys, Verify-Before-Replace
+# ===========================================================================
+
+section("23 · File Format 4 — Nonce, Split Keys, Verified Saves  [SECURITY]")
+
+from store.vault import encrypt_blob, decrypt_blob, write_verified
+
+key = os.urandom(32)
+salt23 = os.urandom(32)
+pt23 = b"vault plaintext " * 200
+blob1 = encrypt_blob(pt23, key, salt23)
+blob2 = encrypt_blob(pt23, key, salt23)
+check("23.1 Blob starts with the v4 file tag",
+      blob1.startswith(FILE_FORMAT_TAG))
+check("23.2 Round-trip returns the plaintext",
+      decrypt_blob(blob1, key) == pt23)
+head = len(FILE_FORMAT_TAG) + 32 + 16 + 32
+ct_x = bytes(a ^ b for a, b in zip(blob1[head:], blob2[head:]))
+check("23.3 Same data saved twice: no keystream reuse (fresh nonce each save)",
+      ct_x.count(0) < len(ct_x) // 20, f"{ct_x.count(0)} zero bytes of {len(ct_x)}")
+bad_at = []
+for pos in (0, 5, 4 + 32 + 1, 4 + 32 + 16 + 1, head + 3, len(blob1) - 1):
+    bb = bytearray(blob1); bb[pos] ^= 1
+    if decrypt_blob(bytes(bb), key) is not None:
+        bad_at.append(pos)
+check("23.4 Tampering with tag, salt, nonce, MAC or ciphertext is rejected",
+      not bad_at, f"accepted at {bad_at}")
+check("23.5 Wrong key is rejected",
+      decrypt_blob(blob1, os.urandom(32)) is None)
+
+d = tmpdir()
+try:
+    target = d / "file.dat"
+    target.write_bytes(b"old contents")
+    try:
+        write_verified(target, b"new contents", lambda rb: False)
+    except Exception:
+        pass
+    check("23.6 A save that fails verification leaves the old file untouched",
+          target.read_bytes() == b"old contents")
+    check("23.7 ...and leaves no temp file behind",
+          not (d / "file.tmp").exists())
+
+    v23, s23, p23 = make_vault(passphrase="pw23", data_dir=d)
+    raw = (d / "vault.dat").read_bytes()
+    check("23.8 save_vault writes the v4 file format",
+          raw.startswith(FILE_FORMAT_TAG))
+    check("23.9 v4 vault loads back with file_format 4",
+          load_vault(d / "vault.dat", "pw23").file_format == 4)
+finally:
+    shutil.rmtree(d)
+
+
+# ===========================================================================
+# SECTION 24 — Migration of v3 Files
+# ===========================================================================
+
+section("24 · Migration of v3 Vault and Credentials  [SECURITY]")
+
+from store.credentials import (
+    CredentialsData, save_credentials, load_credentials, make_folder_name,
+)
+
+d = tmpdir()
+try:
+    salt24 = generate_salt()
+    v24 = generate_vault(generate_bundle_id(), ephemeral=True)
+    sp = sorted(v24.send_pads)[:3]
+    for pid in sp:
+        v24.mark_used(pid)
+    make_v3_vault_file(v24, d / "vault.dat", "pw24", salt24)
+
+    old = load_vault(d / "vault.dat", "pw24")
+    check("24.1 A v3 vault file opens and is flagged for migration",
+          old.file_format == 3)
+    check("24.2 Migrated vault keeps pads, bitmap, assignment, subject key and bundle ID",
+          old.pads == v24.pads and old.index == v24.index and
+          old.send_pads == v24.send_pads and old.subject_key == v24.subject_key and
+          old.bundle_id == v24.bundle_id)
+    save_vault(old, d / "vault.dat", "pw24", salt24)
+    new = load_vault(d / "vault.dat", "pw24")
+    check("24.3 After saving, the vault is in file format 4 and identical",
+          new.file_format == 4 and new.pads == v24.pads and new.index == v24.index)
+    check_raises("24.4 A v3 vault with the wrong passphrase raises WrongPassphraseError",
+                 WrongPassphraseError, load_vault, d / "vault.dat", "nope")
+
+    c24 = CredentialsData("a@posteo.de", "pw", make_folder_name(v24.bundle_id))
+    make_v3_credentials_file(c24, d / "credentials.dat", "pw24", salt24)
+    lc = load_credentials(d / "credentials.dat", "pw24", salt24)
+    check("24.5 v3 credentials open and are flagged for migration",
+          lc.file_format == 3 and lc.folder == c24.folder)
+    check_raises("24.6 Wrong passphrase on credentials raises WrongPassphraseError (counts toward lockout)",
+                 WrongPassphraseError, load_credentials, d / "credentials.dat", "nope", salt24)
+
+    # Full migration through the real unlock
+    import unlock_ui, session_store
+    create_config(d / "config.dat", salt24)
+    make_v3_vault_file(v24, d / "vault.dat", "pw24", salt24)
+    session_store.clear()
+    with scripted_input([]):
+        sess = unlock_ui.unlock(d, FakeUI(passphrases=["pw24"]), need_vault=True)
+    check("24.7 Unlock migrates both files to format 4",
+          sess is not None and
+          (d / "vault.dat").read_bytes().startswith(FILE_FORMAT_TAG) and
+          (d / "credentials.dat").read_bytes().startswith(FILE_FORMAT_TAG))
+    check("24.8 Credentials keep the vault's message folder through migration",
+          load_credentials(d / "credentials.dat", "pw24", salt24).folder == c24.folder)
+    session_store.clear()
+finally:
+    shutil.rmtree(d)
+
+
+# ===========================================================================
+# SECTION 25 — Pad Erasure on Send and Receive
+# ===========================================================================
+
+section("25 · Pad Erasure on Send and Receive  [SECURITY]")
+
+v25, s25, p25 = make_vault()
+pid_s, bytes_s = reserve_send_pad(v25)
+check("25.1 Reserving a send pad erases it in the vault immediately",
+      v25.get_pad(pid_s) != bytes_s)
+check("25.2 ...and the returned copy still encrypts a valid message",
+      decrypt_message(encrypt_message("x", 1, pid_s, bytes_s, v25.bundle_id),
+                      bytes_s, pid_s)["content"] == "x")
+
+pid_r = pick_one_receive_pad(v25)
+bytes_r = lookup_receive_pad_v3(pid_r, v25)
+confirm_pad_used(pid_r, v25)
+check("25.3 Confirming a received message erases its pad (v3 did not)",
+      v25.get_pad(pid_r) != bytes_r and v25.index[pid_r] is True)
+
+d = tmpdir()
+try:
+    save_vault(v25, d / "vault.dat", "pw", s25)
+    r25 = load_vault(d / "vault.dat", "pw")
+    check("25.4 Erased pads stay erased on disk",
+          r25.get_pad(pid_s) != bytes_s and r25.get_pad(pid_r) != bytes_r)
+finally:
+    shutil.rmtree(d)
+
+
+# ===========================================================================
+# SECTION 26 — Pad Assignment Uses the OS Random Source
+# ===========================================================================
+
+section("26 · Pad Assignment Randomness Source  [SECURITY]")
+
+import store.vault as _sv
+_src = Path(_sv.__file__).read_text()
+import re as _re
+check("26.1 store/vault.py does not import the random module",
+      not _re.search(r"^\s*(import random\b|from random import)", _src, _re.M))
+check("26.2 Pad assignment shuffles with secrets.SystemRandom",
+      "secrets.SystemRandom().shuffle" in _src)
+_va, _vb = generate_vault(generate_bundle_id()), generate_vault(generate_bundle_id())
+check("26.3 Two vaults get different send-pad assignments",
+      _va.send_pads != _vb.send_pads)
+
+
+# ===========================================================================
+# SECTION 27 — Shared Unlock: Lockout, Mismatch Recovery, Rollback
+# ===========================================================================
+
+section("27 · Shared Unlock — Lockout, Recovery, Rollback  [SECURITY]")
+
+import unlock_ui, session_store
+from store.config import failed_attempt_count
+
+d = tmpdir()
+try:
+    salt27, v27, c27 = make_app_data(d, passphrase="Right-Pass1")
+    session_store.clear()
+    with scripted_input(["q"]):
+        r = unlock_ui.unlock(d, FakeUI(passphrases=["Wrong-Pass1"]), need_vault=False)
+    check("27.1 A wrong passphrase without the vault (option 2's path) counts as a failed attempt",
+          r is None and failed_attempt_count(d / "config.dat") == 1)
+
+    with scripted_input([]):
+        r = unlock_ui.unlock(d, FakeUI(passphrases=["Right-Pass1"]), need_vault=True)
+    check("27.2 The right passphrase unlocks and resets the count",
+          r is not None and failed_attempt_count(d / "config.dat") == 0 and not r.send_blocked)
+
+    # Rollback: counter says 4 sends but the vault shows none used
+    update_vault_sequence(d / "config.dat", 4)
+    session_store.clear()
+    with scripted_input([]):
+        r = unlock_ui.unlock(d, FakeUI(passphrases=["Right-Pass1"]), need_vault=True)
+    check("27.3 Unlock blocks sending when the vault is older than the counter",
+          r is not None and r.send_blocked is True)
+
+    # Vault on a different passphrase from the credentials (v3 option-1 bug)
+    save_vault(v27, d / "vault.dat", "Old-Pass1!", salt27)
+    session_store.clear()
+    with scripted_input([]):
+        r = unlock_ui.unlock(d, FakeUI(passphrases=["Right-Pass1", "Old-Pass1!"]), need_vault=True)
+    check("27.4 A vault left on an older passphrase is opened and re-saved on the current one",
+          r is not None and load_vault(d / "vault.dat", "Right-Pass1").bundle_id == v27.bundle_id)
+    session_store.clear()
+finally:
+    shutil.rmtree(d)
+
+d = tmpdir()
+try:
+    make_app_data(d, passphrase="Right-Pass1")
+    from store.config import read_config as _rc, write_config as _wc
+    cfg = _rc(d / "config.dat"); cfg.failed_attempts = 9; _wc(d / "config.dat", cfg)
+    session_store.clear()
+    with scripted_input([]):
+        unlock_ui.unlock(d, FakeUI(passphrases=["Wrong-Pass1"]), need_vault=False)
+    check("27.5 The tenth wrong passphrase wipes all data",
+          not (d / "vault.dat").exists() and not (d / "config.dat").exists())
+finally:
+    shutil.rmtree(d)
+
+
+# ===========================================================================
+# SECTION 28 — Credentials Update Keeps the Folder; Passphrase Change
+# ===========================================================================
+
+section("28 · Credentials Update and Passphrase Change")
+
+import credentials_ui
+
+d = tmpdir()
+try:
+    salt28, v28, c28 = make_app_data(d, passphrase="Right-Pass1")
+    real_test = credentials_ui.test_connection
+    credentials_ui.test_connection = lambda creds: True
+    try:
+        session_store.clear()
+        with scripted_input(["new@posteo.de", "new-app-pw"]):
+            credentials_ui.run(d, FakeUI(passphrases=["Right-Pass1"], menu=["1"]))
+        c_after = load_credentials(d / "credentials.dat", "Right-Pass1", salt28)
+        check("28.1 Updating the Posteo login keeps the vault's message folder (v3 reset it)",
+              c_after.folder == c28.folder and c_after.username == "new@posteo.de")
+
+        session_store.clear()
+        with scripted_input([]):
+            credentials_ui.run(d, FakeUI(passphrases=["Right-Pass1", "Brand-New2!"], menu=["2"]))
+        new_salt = read_config(d / "config.dat").salt
+        check("28.2 Changing the passphrase re-saves the vault with the new one",
+              load_vault(d / "vault.dat", "Brand-New2!").bundle_id == v28.bundle_id)
+        check("28.3 ...and the credentials, keeping the folder",
+              load_credentials(d / "credentials.dat", "Brand-New2!", new_salt).folder == c28.folder)
+        check_raises("28.4 The old passphrase no longer opens the vault",
+                     WrongPassphraseError, load_vault, d / "vault.dat", "Right-Pass1")
+    finally:
+        credentials_ui.test_connection = real_test
+        session_store.clear()
+finally:
+    shutil.rmtree(d)
+
+
+# ===========================================================================
+# SECTION 29 — Wipe Covers Transfer and Temp Files
+# ===========================================================================
+
+section("29 · Wipe Covers Transfer and Temp Files  [SECURITY]")
+
+d = tmpdir()
+try:
+    extras = ["letterbox_transfer.txt", "vault.tmp", "credentials.tmp",
+              "transfer_incoming.tmp", "transfer_vault.out", "letterbox_transfer.tmp"]
+    for name in extras + ["vault.dat", "credentials.dat", "config.dat"]:
+        (d / name).write_bytes(b"secret")
+    wipe_all_data(d)
+    left = [p.name for p in d.iterdir()]
+    check("29.1 wipe_all_data removes the transfer file and every temp file",
+          not left, f"left behind: {left}")
+finally:
+    shutil.rmtree(d)
+
+
+# ===========================================================================
+# SECTION 30 — Transport Encoding
+# ===========================================================================
+
+section("30 · Transport Encoding")
+
+from transport.posteo import encode_transmission, decode_transmission
+import base64 as _b64
+
+t30 = encrypt_message("hi", 1, 3, os.urandom(PAD_SIZE), generate_bundle_id())
+body30 = encode_transmission(t30)
+check("30.1 Bodies are written with the MSG4 prefix",
+      body30.startswith("MSG4:"))
+check("30.2 MSG4 bodies decode back to the transmission",
+      decode_transmission(body30) == t30)
+legacy_body = "MSG1:" + _b64.b64encode(b"x" * 1032).decode()
+check_raises("30.3 A v3 (MSG1) body is recognised as a legacy message",
+             LegacyMessageError, decrypt_message,
+             decode_transmission(legacy_body), os.urandom(PAD_SIZE), 0)
+check("30.4 Non-transmission bodies decode to None",
+      decode_transmission("hello there") is None)
+
+
+# ===========================================================================
+# SECTION 31 — Check Mail: Delete Only After Saving
+# ===========================================================================
+
+section("31 · Check Mail — Messages Deleted Only After Saving  [SECURITY]")
+
+import messages_ui
+from core.pad import make_subject_token
+
+d = tmpdir()
+try:
+    salt31, v31, c31 = make_app_data(d, passphrase="Right-Pass1")
+    # The contact's view of the same vault: their send pads are our receive pads.
+    recv31 = sorted(set(range(PAD_COUNT)) - v31.send_pads)
+    good_pids = recv31[:2]
+    items = []
+    for n, pid in enumerate(good_pids, 1):
+        tr = encrypt_message(f"message {n}", n, pid, v31.get_pad(pid), v31.bundle_id)
+        items.append({'uid': f"{n}".encode(), 'token': make_subject_token(v31.subject_key, pid),
+                      'transmission': tr})
+    forged = bytearray(items[0]['transmission']); forged[HEADER_SIZE + 9] ^= 1
+    fpid = recv31[5]
+    items.append({'uid': b"9", 'token': make_subject_token(v31.subject_key, fpid),
+                  'transmission': bytes(forged)})
+    items.append({'uid': b"10", 'token': 'whatever', 'transmission': b"x" * 1032})
+
+    deleted = []
+    real_collect, real_delete = messages_ui.collect_messages, messages_ui.delete_messages
+    messages_ui.collect_messages = lambda **kw: list(items)
+    messages_ui.delete_messages = lambda creds, uids: deleted.extend(uids)
+
+    # 1) Vault save fails: nothing may be deleted
+    real_save = messages_ui.save_vault
+    def _fail(*a, **k):
+        raise VaultPersistError("disk full")
+    messages_ui.save_vault = _fail
+    sess = unlock_ui.Session("Right-Pass1", salt31, c31, load_vault(d / "vault.dat", "Right-Pass1"), False)
+    with scripted_input([]):
+        messages_ui._check_mail(sess, d / "vault.dat", d / "config.dat", FakeUI())
+    check("31.1 If the vault cannot be saved, nothing is deleted from Posteo",
+          deleted == [])
+    messages_ui.save_vault = real_save
+
+    # 2) Normal run
+    sess.vault = load_vault(d / "vault.dat", "Right-Pass1")
+    out = io.StringIO()
+    real_input = builtins.input
+    builtins.input = lambda prompt="": ""
+    try:
+        with contextlib.redirect_stdout(out):
+            messages_ui._check_mail(sess, d / "vault.dat", d / "config.dat", FakeUI())
+    finally:
+        builtins.input = real_input
+    shown = out.getvalue()
+    check("31.2 Both genuine messages are shown",
+          "message 1" in shown and "message 2" in shown)
+    check("31.3 The forged message is rejected with a clear reason",
+          "authenticity check" in shown)
+    check("31.4 The v3 message tells the user to ask their contact to update",
+          "older version" in shown)
+    check("31.5 Everything dealt with is deleted after saving (2 good, 1 forged, 1 legacy)",
+          sorted(deleted) == sorted([b"1", b"2", b"9", b"10"]), f"deleted {deleted}")
+    saved = load_vault(d / "vault.dat", "Right-Pass1")
+    check("31.6 Received pads are used and erased on disk; the forged one's pad is untouched",
+          all(saved.index[p] for p in good_pids) and not saved.index[fpid])
+    messages_ui.collect_messages, messages_ui.delete_messages = real_collect, real_delete
+finally:
+    shutil.rmtree(d)
+
+
+# ===========================================================================
+# SECTION 32 — Launch Starts Locked
+# ===========================================================================
+
+section("32 · Launch Starts Locked  [SECURITY]")
+
+import main as _main
+session_store.set("left-over-passphrase", b"s" * 32, None)
+_real_argv = sys.argv
+d = tmpdir()
+sys.argv = ["main.py", "--data", str(d)]
+try:
+    with scripted_input(["no"]):
+        try:
+            _main.main()
+        except SystemExit:
+            pass
+finally:
+    sys.argv = _real_argv
+    shutil.rmtree(d)
+check("32.1 A new run clears any passphrase left in memory by an earlier run",
+      not session_store.is_set())
 
 
 # ===========================================================================

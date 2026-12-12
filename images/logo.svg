@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>My Secret Message</title>
+  <!-- My-family logo: white line art on the family blue tile. A vault: rounded safe body
+       with a combination dial (ring, twelve ticks with a longer one at the top, centre knob) and two feet. -->
+  <rect width="512" height="512" fill="#2F5DA8"/>
+  <g transform="translate(256 262) scale(0.82) translate(-256 -262)" fill="none" stroke="#FFFFFF" stroke-width="32" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="88" y="104" width="336" height="288" rx="48"/>
+    <path d="M152 408 V436 M360 408 V436"/>
+    <circle cx="256" cy="248" r="84"/>
+    <path d="M256.0 198.0 L256.0 182.0 M284.0 199.5 L289.0 190.8 M304.5 220.0 L313.2 215.0 M312.0 248.0 L322.0 248.0 M304.5 276.0 L313.2 281.0 M284.0 296.5 L289.0 305.2 M256.0 304.0 L256.0 314.0 M228.0 296.5 L223.0 305.2 M207.5 276.0 L198.8 281.0 M200.0 248.0 L190.0 248.0 M207.5 220.0 L198.8 215.0 M228.0 199.5 L223.0 190.8" stroke-width="12"/>
+    <circle cx="256" cy="248" r="24" fill="#FFFFFF" stroke="none"/>
+  </g>
+</svg>

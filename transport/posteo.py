@@ -7,8 +7,8 @@
 #                a message directly to the outbound folder using
 #                IMAP APPEND. No email is sent. No SMTP is used.
 #   - Receiving: Bob connects to the same shared account and reads
-#                messages from his inbound folder (Alice's outbound).
-#                Messages are deleted after successful collection.
+#                messages from the shared folder. Each message is
+#                deleted only after it has been dealt with on the iPad.
 #
 # This means:
 #   - No SMTP logs anywhere
@@ -22,12 +22,12 @@
 # needs to provide delivery. Security comes from the encryption layer.
 #
 # Message format on the server:
-#   Subject: msg-[bundle_id_hex]-[pad_id_hex]
-#   Body:    MSG1:[base64 encoded transmission]
+#   Subject: msg-[bundle_id_hex]-[subject_token_hex]
+#   Body:    MSG4:[base64 encoded transmission]
 #
-# The subject line encodes bundle_id and pad_id so the client can
-# search for messages matching known bundle IDs without downloading
-# all messages in the folder.
+# The subject carries the bundle ID (so the client can search for its
+# vault's messages) and an HMAC token that only the two correspondents
+# can map back to a pad ID.
 #
 # ---------------------------------------------------------------------------
 # Change Control
@@ -37,6 +37,8 @@
 # ---------------------------------------------------------------------------
 # 2026-05-02  M.Lines   Initial version
 # 2026-05-09  M.Lines   v3.1.0: subject token obfuscation; own-message filter via token table
+# 2026-12-12  M.Lines   v4.0.0: MSG4 bodies; v3 MSG1 bodies recognised; messages deleted
+#                               only after processing (delete_messages), by UID
 # ---------------------------------------------------------------------------
 
 import base64
@@ -64,9 +66,11 @@ from core.pad import make_subject_token
 # Message encoding
 # ---------------------------------------------------------------------------
 
-# Prefix identifies this as a Letterbox transmission.
-# Version number allows future format changes.
-MSG_PREFIX = 'MSG1:'
+# Prefix marks the body as a message transmission. The number is the
+# message format: 'MSG4:' for format 4. 'MSG1:' bodies come from v3 and
+# are recognised so the user can be told to ask their contact to update.
+MSG_PREFIX        = 'MSG4:'
+LEGACY_MSG_PREFIX = 'MSG1:'
 
 
 def encode_transmission(transmission: bytes) -> str:
@@ -91,22 +95,18 @@ def decode_transmission(body: str) -> bytes:
     """
     Decode an email body back to raw transmission bytes.
 
-    Args:
-        body: email body string
-
-    Returns:
-        transmission bytes, or None if body is not a valid transmission
+    Returns the decoded bytes for a current or v3 body (core.message
+    tells them apart and checks the size), or None if the body is not
+    a transmission at all.
     """
     body = body.strip()
-    if not body.startswith(MSG_PREFIX):
-        return None
-    try:
-        data = base64.b64decode(body[len(MSG_PREFIX):])
-    except Exception:
-        return None
-    if len(data) != TRANSMISSION_SIZE:
-        return None
-    return data
+    for prefix in (MSG_PREFIX, LEGACY_MSG_PREFIX):
+        if body.startswith(prefix):
+            try:
+                return base64.b64decode(body[len(prefix):], validate=False)
+            except Exception:
+                return None
+    return None
 
 
 def make_subject(bundle_id: int, subject_token: str) -> str:
@@ -263,103 +263,77 @@ def collect_messages(
     own_token_table:  set = None,
 ) -> list:
     """
-    Collect all pending transmissions from the shared folder.
+    Fetch all pending transmissions for this vault from the shared folder.
 
-    Returns list of (subject_token, transmission_bytes) tuples.
-    Own messages (token is in own_token_table) are deleted but not returned.
+    Nothing is deleted here. The caller deletes each message with
+    delete_messages() only once it has been dealt with (shown and the
+    vault saved, or found to be a duplicate or unusable). v3 deleted
+    messages as soon as they were downloaded, so any failure on the
+    iPad afterwards lost them.
 
-    Args:
-        bundle_id:        vault bundle ID to search for
-        credentials:      Posteo account credentials
-        own_token_table:  set of token strings we sent (from vault.token_table)
+    Own messages (subject token in own_token_table) are skipped and left
+    for the correspondent.
 
     Returns:
-        list of (token, transmission_bytes) tuples
+        list of dicts: {'uid': bytes, 'token': str, 'transmission': bytes or None}
+        transmission is None when the body is not a readable transmission.
 
     Raises:
-        ReceiveError if the folder cannot be accessed.
+        ReceiveError / PosteoConnectionError if the folder cannot be read.
     """
-    transmissions = []
+    results        = []
     subject_prefix = f'msg-{bundle_id:08x}'
-
-    own_tokens = own_token_table or set()
+    own_tokens     = own_token_table or set()
 
     try:
         conn = _connect(credentials)
         try:
-            # Check inbound folder exists
             status, _ = conn.select(credentials.folder)
             if status != 'OK':
-                # Folder does not exist yet -- no messages waiting
+                return []   # folder does not exist yet -- no messages
+
+            status, data = conn.uid('SEARCH', None, f'SUBJECT "{subject_prefix}"')
+            if status != 'OK' or not data or not data[0]:
                 return []
 
-            # Search for messages matching our bundle ID
-            status, message_ids = conn.search(
-                None,
-                f'SUBJECT "{subject_prefix}"'
-            )
-
-            if status != 'OK' or not message_ids[0]:
-                return []
-
-            ids = message_ids[0].split()
-
-            for msg_id in ids:
+            for uid in data[0].split():
                 try:
-                    # Fetch subject to get token, then check if it's our own message
-                    msg_token = ''
-                    status2, hdr = conn.fetch(msg_id, '(BODY[HEADER.FIELDS (SUBJECT)])')
-                    if status2 == 'OK' and hdr and hdr[0]:
-                        hdr_text = hdr[0][1]
-                        if isinstance(hdr_text, bytes):
-                            hdr_text = hdr_text.decode('utf-8', errors='ignore')
-                        subject = ''
-                        for line in hdr_text.splitlines():
-                            if line.lower().startswith('subject:'):
-                                subject = line[8:].strip()
-                                break
-                        _, token_from_subject = parse_subject(subject)
-                        msg_token = token_from_subject or ''
-                        if token_from_subject in own_tokens:
-                            # Our own message -- leave for correspondent, skip
-                            continue
-
-                    # Fetch message
-                    status, data = conn.fetch(msg_id, '(RFC822)')
-                    if status != 'OK' or not data or not data[0]:
+                    status, hdr = conn.uid('FETCH', uid, '(BODY.PEEK[HEADER.FIELDS (SUBJECT)])')
+                    if status != 'OK' or not hdr or not isinstance(hdr[0], tuple):
                         continue
+                    hdr_text = hdr[0][1]
+                    if isinstance(hdr_text, bytes):
+                        hdr_text = hdr_text.decode('utf-8', errors='ignore')
+                    subject = ''
+                    for line in hdr_text.splitlines():
+                        if line.lower().startswith('subject:'):
+                            subject = line[8:].strip()
+                            break
+                    _, token = parse_subject(subject)
+                    if token in own_tokens:
+                        continue   # our own message -- leave for correspondent
 
-                    raw_email = data[0][1]
+                    status, msg_data = conn.uid('FETCH', uid, '(BODY.PEEK[])')
+                    if status != 'OK' or not msg_data or not isinstance(msg_data[0], tuple):
+                        continue
+                    raw_email = msg_data[0][1]
                     if isinstance(raw_email, str):
                         raw_email = raw_email.encode('utf-8')
 
-                    parsed = email.message_from_bytes(raw_email)
-                    body   = parsed.get_payload(decode=True)
+                    body = email.message_from_bytes(raw_email).get_payload(decode=True)
+                    transmission = None
+                    if body is not None:
+                        transmission = decode_transmission(
+                            body.decode('utf-8', errors='ignore'))
 
-                    if body is None:
-                        continue
-
-                    body_str     = body.decode('utf-8', errors='ignore')
-                    transmission = decode_transmission(body_str)
-
-                    if transmission is not None:
-                        transmissions.append((msg_token, transmission))
-                        # Delete from server after successful decode
-                        conn.store(msg_id, '+FLAGS', '\\Deleted')
-                    # If decode failed, leave message on server
-
+                    results.append({
+                        'uid':          uid,
+                        'token':        token or '',
+                        'transmission': transmission,
+                    })
                 except Exception:
-                    # Skip individual message errors
-                    # Leave the message on server for next attempt
+                    # Skip this one; it stays on the server for next time.
                     continue
-
-            # Expunge all deleted messages (own messages and received).
-            # Previously only expunged when transmissions were found,
-            # leaving own-message deletions unflushed until the next
-            # receive that collected a real message.
-            if transmissions or ids:
-                conn.expunge()
-
         finally:
             try:
                 conn.logout()
@@ -374,13 +348,45 @@ def collect_messages(
             "Check your internet connection and Posteo credentials."
         ) from e
 
-    return transmissions
+    return results
+
+
+def delete_messages(credentials: CredentialsData, uids: list) -> None:
+    """
+    Delete processed messages (by IMAP UID) from the shared folder.
+
+    Raises:
+        ReceiveError / PosteoConnectionError if they cannot be deleted.
+        The messages then stay on the server; the next check finds them
+        again and treats them as duplicates.
+    """
+    if not uids:
+        return
+    try:
+        conn = _connect(credentials)
+        try:
+            status, _ = conn.select(credentials.folder)
+            if status != 'OK':
+                raise ReceiveError("The message folder could not be opened.")
+            conn.uid('STORE', b','.join(uids), '+FLAGS', '(\\Deleted)')
+            conn.expunge()
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+    except (PosteoConnectionError, ReceiveError):
+        raise
+    except Exception as e:
+        raise ReceiveError(f"Could not remove read messages from Posteo: {e}") from e
 
 
 # ---------------------------------------------------------------------------
 # Vault transfer via Posteo
 # ---------------------------------------------------------------------------
 
+# Legacy names from the app's original name, kept so a transfer started
+# by either version is found (see Legacy identifiers, TECHNICAL_OVERVIEW.md).
 VAULT_SUBJECT  = 'letterbox-vault-transfer'
 VAULT_FOLDER   = 'Letterbox-Setup'
 

@@ -33,10 +33,17 @@
 #      the encrypted block. It cannot be tampered with by an
 #      attacker who does not have the passphrase.
 #
-# Encryption:
-#   Key derivation: PBKDF2-HMAC-SHA256 (200,000 iterations)
-#   Encryption:     XOR with a SHA256-based keystream
-#   Authentication: HMAC-SHA256 of the ciphertext
+# Encryption (file format 4, also used for credentials.dat):
+#   Key derivation: PBKDF2-HMAC-SHA256 (200,000 iterations) -> master key
+#   Sub-keys:       enc_key = HMAC(master, 'enc'), mac_key = HMAC(master, 'mac')
+#   Encryption:     XOR with a SHA256(enc_key + nonce + counter) keystream,
+#                   with a fresh random nonce on every save
+#   Authentication: HMAC-SHA256(mac_key, tag + salt + nonce + ciphertext)
+#
+#   v3 files ([SALT][HMAC][CIPHERTEXT], one key, no nonce) are still read
+#   so they can be migrated; they are never written. Without a nonce every
+#   v3 save reused the same keystream, so two copies of a v3 vault showed
+#   which pads had changed between them.
 #
 #   The encryption is not AES -- it is a simple XOR keystream
 #   derived from the key. This is intentional: it uses only
@@ -53,6 +60,9 @@
 # 2026-05-02  M.Lines   Initial version
 # 2026-05-08  M.Lines   v3.0:   VaultData.subject_key added; vault format version 3
 # 2026-05-09  M.Lines   v3.1.0: subject_key, token_table added; vault format version 3
+# 2026-12-12  M.Lines   v4.0.0: file format 4 (nonce, split keys, verify-before-replace);
+#                               reads v3 files for migration; pad assignment via
+#                               secrets.SystemRandom (was the random module)
 # ---------------------------------------------------------------------------
 
 import hashlib
@@ -68,6 +78,10 @@ from core.constants import (
     PAD_ASSIGN_SIZE,
     VAULT_MAGIC,
     VAULT_VERSION,
+    SUPPORTED_VAULT_VERSIONS,
+    FILE_FORMAT_TAG,
+    FILE_NONCE_SIZE,
+    FILE_MAC_SIZE,
     VAULT_SALT_SIZE,
     VAULT_MAGIC_SIZE,
     VAULT_CHECKSUM_SIZE,
@@ -175,69 +189,101 @@ def derive_history_key(passphrase: str, salt: bytes) -> bytes:
 # Keystream and encryption
 # ---------------------------------------------------------------------------
 
-def _generate_keystream(key: bytes, length: int) -> bytes:
+def _split_keys(master_key: bytes) -> tuple:
+    """Derive independent encryption and MAC keys from a master key."""
+    enc_key = hmac.new(master_key, b'enc', hashlib.sha256).digest()
+    mac_key = hmac.new(master_key, b'mac', hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _generate_keystream(key: bytes, length: int, nonce: bytes = b'') -> bytes:
     """
-    Generate a deterministic keystream of the requested length
-    by repeatedly hashing the key with a counter.
+    Generate a keystream of the requested length:
+        SHA256(key + nonce + counter) for counter = 0, 1, 2, ...
 
-    This is used to XOR-encrypt the vault plaintext.
-    It is not a one-time pad -- it is a stream cipher based on
-    SHA256. Its security depends entirely on the key being secret.
-
-    The key comes from PBKDF2 with 200,000 iterations, so the
-    key is hard to brute-force even if the ciphertext is known.
-
-    Args:
-        key:    32-byte derived key
-        length: number of keystream bytes to produce
-
-    Returns:
-        bytes of the requested length
+    It is a stream cipher, not a one-time pad: its security depends on
+    the key being secret and the (key, nonce) pair never repeating.
+    File format 4 uses a fresh random nonce on every save. (v3 used an
+    empty nonce, which is kept only for reading v3 files.)
     """
-    stream    = bytearray()
-    counter   = 0
-    key_bytes = key  # already bytes
-
+    stream  = bytearray()
+    counter = 0
+    prefix  = key + nonce
     while len(stream) < length:
-        block = hashlib.sha256(
-            key_bytes + counter.to_bytes(8, 'big')
-        ).digest()
-        stream.extend(block)
+        stream.extend(hashlib.sha256(prefix + counter.to_bytes(8, 'big')).digest())
         counter += 1
-
     return bytes(stream[:length])
 
 
 def _xor(data: bytes, keystream: bytes) -> bytes:
     """
-    XOR data with keystream byte by byte.
-    Both must be the same length.
+    XOR data with keystream. Both must be the same length.
     Encryption and decryption are the same operation.
+    Uses one big-integer XOR, which is far faster than a byte loop
+    on a 5 MB vault.
     """
     assert len(data) == len(keystream), (
         f"XOR length mismatch: data={len(data)}, "
         f"keystream={len(keystream)}"
     )
-    return bytes(d ^ k for d, k in zip(data, keystream))
+    if not data:
+        return b''
+    return (int.from_bytes(data, 'big') ^ int.from_bytes(keystream, 'big')).to_bytes(len(data), 'big')
+
+
+def encrypt_blob(plaintext: bytes, master_key: bytes, salt: bytes) -> bytes:
+    """
+    Encrypt and authenticate data in file format 4.
+
+    Returns:
+        FILE_FORMAT_TAG + salt + nonce + mac + ciphertext
+    """
+    from util.random import random_bytes as _rb
+    enc_key, mac_key = _split_keys(master_key)
+    nonce      = _rb(FILE_NONCE_SIZE)
+    ciphertext = _xor(plaintext, _generate_keystream(enc_key, len(plaintext), nonce))
+    mac        = hmac.new(mac_key, FILE_FORMAT_TAG + salt + nonce + ciphertext,
+                          hashlib.sha256).digest()
+    return FILE_FORMAT_TAG + salt + nonce + mac + ciphertext
+
+
+def blob_salt(data: bytes) -> bytes:
+    """Return the salt stored in a format-4 blob, or None for a v3 file."""
+    if data.startswith(FILE_FORMAT_TAG) and len(data) >= len(FILE_FORMAT_TAG) + VAULT_SALT_SIZE:
+        return data[len(FILE_FORMAT_TAG):len(FILE_FORMAT_TAG) + VAULT_SALT_SIZE]
+    return None
+
+
+def decrypt_blob(data: bytes, master_key: bytes) -> bytes:
+    """
+    Verify and decrypt a format-4 blob produced by encrypt_blob().
+    The MAC is checked (constant time) before anything is decrypted.
+
+    Returns plaintext, or None if the blob is malformed or the MAC fails
+    (wrong passphrase or tampered file).
+    """
+    t = len(FILE_FORMAT_TAG)
+    head = t + VAULT_SALT_SIZE + FILE_NONCE_SIZE + FILE_MAC_SIZE
+    if not data.startswith(FILE_FORMAT_TAG) or len(data) < head:
+        return None
+    salt       = data[t:t + VAULT_SALT_SIZE]
+    nonce      = data[t + VAULT_SALT_SIZE:t + VAULT_SALT_SIZE + FILE_NONCE_SIZE]
+    mac_stored = data[head - FILE_MAC_SIZE:head]
+    ciphertext = data[head:]
+    enc_key, mac_key = _split_keys(master_key)
+    mac = hmac.new(mac_key, FILE_FORMAT_TAG + salt + nonce + ciphertext,
+                   hashlib.sha256).digest()
+    if not hmac.compare_digest(mac_stored, mac):
+        return None
+    return _xor(ciphertext, _generate_keystream(enc_key, len(ciphertext), nonce))
 
 
 def _encrypt(plaintext: bytes, key: bytes) -> bytes:
     """
-    Encrypt plaintext using XOR keystream + HMAC authentication.
+    LEGACY v3 format, kept only so tests can build v3 files for the
+    migration tests. Never used to write app data.
 
-    Layout of returned ciphertext:
-        [HMAC:       32 bytes]  HMAC-SHA256 of the XOR ciphertext
-        [CIPHERTEXT: variable]  XOR of plaintext with keystream
-
-    The HMAC authenticates the ciphertext. On decryption, the HMAC
-    is verified before any other processing. This detects both
-    tampering and wrong passphrase (which produces a wrong key,
-    which produces a wrong HMAC).
-
-    However: we also check the magic bytes inside the plaintext
-    after decryption as a secondary human-readable check, because
-    an HMAC failure alone could mean either wrong passphrase or
-    tampering, and we want to give the user the right message.
+        [HMAC: 32 bytes][CIPHERTEXT]  (one key, no nonce)
     """
     keystream  = _generate_keystream(key, len(plaintext))
     ciphertext = _xor(plaintext, keystream)
@@ -247,28 +293,47 @@ def _encrypt(plaintext: bytes, key: bytes) -> bytes:
 
 def _decrypt(ciphertext_with_mac: bytes, key: bytes) -> bytes:
     """
-    Decrypt ciphertext produced by _encrypt().
-
-    Verifies the HMAC before decrypting. A failed HMAC means
-    either wrong key (wrong passphrase) or tampered data.
-    We return None on HMAC failure and let the caller check
-    the magic bytes to determine which case it is.
-
-    Returns decrypted plaintext, or None if HMAC verification fails.
+    Decrypt a LEGACY v3 block produced by _encrypt() (read-only, for
+    migration). Verifies the HMAC first; returns None if it fails.
     """
     if len(ciphertext_with_mac) < 32:
         return None
-
-    mac_stored  = ciphertext_with_mac[:32]
-    ciphertext  = ciphertext_with_mac[32:]
+    mac_stored   = ciphertext_with_mac[:32]
+    ciphertext   = ciphertext_with_mac[32:]
     mac_computed = hmac.new(key, ciphertext, 'sha256').digest()
-
-    # Use hmac.compare_digest to prevent timing attacks
     if not hmac.compare_digest(mac_stored, mac_computed):
         return None
+    return _xor(ciphertext, _generate_keystream(key, len(ciphertext)))
 
-    keystream = _generate_keystream(key, len(ciphertext))
-    return _xor(ciphertext, keystream)
+
+def write_verified(path: Path, data: bytes, verify) -> None:
+    """
+    Write data atomically and only replace the existing file once the
+    new copy has been read back and verified.
+
+    Steps: write path.tmp, flush and fsync, read it back, call
+    verify(read_back) -- which must return True -- then rename over path.
+    On any failure the temp file is removed and the old file is untouched.
+
+    Raises:
+        OSError or ValueError on failure (callers wrap these).
+    """
+    tmp_path = path.with_suffix('.tmp')
+    try:
+        with open(tmp_path, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if not verify(tmp_path.read_bytes()):
+            raise ValueError("the saved copy did not verify")
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +384,7 @@ class VaultData:
         index:      list of PAD_COUNT booleans, True = used
         bundle_id:  4-byte int identifying this vault in message headers
         is_transfer: True if this is a transfer vault (TRANSFER_MAGIC)
+        file_format: 3 if loaded from a v3 file (needs migration), else 4
     """
 
     def __init__(
@@ -351,6 +417,7 @@ class VaultData:
         self.token_table  = {}
         self.is_transfer = is_transfer
         self.ephemeral   = ephemeral   # no history, pad erased after use
+        self.file_format = 4           # set to 3 by load_vault for a v3 file
 
     def get_pad(self, pad_id: int) -> bytes:
         """
@@ -374,7 +441,8 @@ class VaultData:
         """
         Overwrite a pad's bytes with fresh random data in-memory.
 
-        Called after sending or receiving in ephemeral mode.
+        Called when a send pad is reserved and when a received
+        message is confirmed (core.pad), in every vault.
         The pad is already marked used; this ensures that even if the
         vault file is somehow read back, the original pad material is
         not recoverable from memory or the saved file.
@@ -394,7 +462,7 @@ class VaultData:
 
     def pick_unused_send_pad(self) -> int:
         """
-        Randomly select an unused pad from the send range (0 to SPLIT_AT-1).
+        Randomly select an unused pad from this party's send pads.
 
         Random selection (not sequential) prevents an observer from
         inferring message count from the pad IDs they see in headers.
@@ -557,45 +625,38 @@ def save_vault(
     salt:       bytes,
 ) -> None:
     """
-    Encrypt and write the vault to disk.
+    Encrypt and write the vault to disk in file format 4.
 
-    Writes atomically via temp file + rename.
-    A crash during write cannot produce a half-written vault file.
+    The new file is written to a temp file, read back and fully
+    verified (MAC and plaintext match) before it replaces the old one.
+    A crash or a bad write cannot leave a damaged or half-written vault.
 
-    The salt must be the same salt that is stored in the config file.
-    It is written unencrypted at the start of the vault file so that
-    the key can be re-derived on load.
-
-    Args:
-        vault:      VaultData to save
-        path:       destination file path
-        passphrase: user's passphrase
-        salt:       32-byte salt from config
+    The salt is written in plaintext inside the file so the key can be
+    re-derived on load.
 
     Raises:
-        VaultPersistError if the file cannot be written.
+        VaultPersistError if the file cannot be written or verified.
     """
     magic     = TRANSFER_MAGIC if vault.is_transfer else VAULT_MAGIC
     plaintext = _build_plaintext(vault, magic)
     key       = derive_vault_key(passphrase, salt,
                                   is_transfer=vault.is_transfer)
-    encrypted = _encrypt(plaintext, key)
+    file_data = encrypt_blob(plaintext, key, salt)
+    digest    = hashlib.sha256(plaintext).digest()
 
-    # File layout: [SALT: 32 bytes][ENCRYPTED BLOCK: variable]
-    file_data = salt + encrypted
+    def _verify(read_back: bytes) -> bool:
+        pt = decrypt_blob(read_back, key)
+        return pt is not None and hashlib.sha256(pt).digest() == digest
 
-    tmp_path = path.with_suffix('.tmp')
     try:
-        tmp_path.write_bytes(file_data)
-        tmp_path.rename(path)
+        write_verified(path, file_data, _verify)
     except Exception as e:
-        if tmp_path.exists():
-            tmp_path.unlink()
         raise VaultPersistError(
-            f"Vault could not be saved: {e}\n"
-            "Sending is disabled until the vault can be saved.\n"
-            "Check available disk space."
+            f"The vault could not be saved ({e}).\n"
+            "Nothing was sent or changed. Free some storage space on\n"
+            "this iPad, then try again."
         ) from e
+    vault.file_format = 4
 
 
 # ---------------------------------------------------------------------------
@@ -641,8 +702,12 @@ def load_vault(
 
     file_data = path.read_bytes()
 
-    # Minimum size check: salt + HMAC + at least the header
-    min_size = VAULT_SALT_SIZE + 32 + VAULT_HEADER_SIZE
+    # File format 4 starts with FILE_FORMAT_TAG; anything else is v3.
+    salt = blob_salt(file_data)
+    file_format = 4 if salt is not None else 3
+    overhead = (len(FILE_FORMAT_TAG) + VAULT_SALT_SIZE + FILE_NONCE_SIZE + FILE_MAC_SIZE
+                if file_format == 4 else VAULT_SALT_SIZE + 32)
+    min_size = overhead + VAULT_HEADER_SIZE
     if len(file_data) < min_size:
         raise VaultSizeError(
             f"Vault file is {len(file_data)} bytes, "
@@ -650,14 +715,13 @@ def load_vault(
             "The file is truncated or corrupt."
         )
 
-    # Split salt from encrypted block
-    salt            = file_data[:VAULT_SALT_SIZE]
-    encrypted_block = file_data[VAULT_SALT_SIZE:]
-
-    # Derive key and attempt decryption
-    key       = derive_vault_key(passphrase, salt,
-                                  is_transfer=is_transfer)
-    plaintext = _decrypt(encrypted_block, key)
+    if file_format == 4:
+        key       = derive_vault_key(passphrase, salt, is_transfer=is_transfer)
+        plaintext = decrypt_blob(file_data, key)
+    else:
+        salt      = file_data[:VAULT_SALT_SIZE]
+        key       = derive_vault_key(passphrase, salt, is_transfer=is_transfer)
+        plaintext = _decrypt(file_data[VAULT_SALT_SIZE:], key)
 
     if plaintext is None:
         # HMAC failed -- wrong passphrase or tampered file.
@@ -688,11 +752,12 @@ def load_vault(
     version  = struct.unpack_from('>H', plaintext, offset)[0]
     offset  += VAULT_VERSION_SIZE
 
-    if version not in (1, VAULT_VERSION):
+    if version not in SUPPORTED_VAULT_VERSIONS:
         raise VaultVersionError(
             f"Vault format version {version} is not supported.\n"
-            f"This client supports versions 1 and {VAULT_VERSION}.\n"
-            "Update Letterbox to open this vault."
+            f"This version of the app opens vault versions "
+            f"{', '.join(str(v) for v in SUPPORTED_VAULT_VERSIONS)}.\n"
+            "Update the app to open this vault."
         )
 
     stored_pad_count = struct.unpack_from('>I', plaintext, offset)[0]
@@ -779,6 +844,7 @@ def load_vault(
         vault.token_table = _load_token_table(token_table_bytes)
     else:
         vault.token_table = _load_token_table(_build_token_table(vault))
+    vault.file_format = file_format
     return vault
 
 
@@ -805,15 +871,15 @@ def generate_vault(bundle_id: int, ephemeral: bool = False) -> VaultData:
     Returns:
         VaultData with all pads unused.
     """
-    import random as _random
     pads     = generate_pad_data(PAD_COUNT, PAD_SIZE)
     index    = [False] * PAD_COUNT
 
     # Randomly assign PAD_ASSIGN_SIZE pad IDs to the initiator.
     # The remaining PAD_ASSIGN_SIZE go to the contact.
     # Random assignment means pad IDs reveal no direction metadata.
+    # secrets.SystemRandom draws from os.urandom (v3 used the random module).
     all_ids   = list(range(PAD_COUNT))
-    _random.shuffle(all_ids)
+    secrets.SystemRandom().shuffle(all_ids)
     send_pads = set(all_ids[:PAD_ASSIGN_SIZE])
 
     subject_key = generate_subject_key()

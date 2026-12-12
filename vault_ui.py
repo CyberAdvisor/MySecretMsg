@@ -1,14 +1,18 @@
 # ---------------------------------------------------------------------------
-# Letterbox v3.1.0
+# My Secret Message v4.0.0
 # vault_ui.py -- Module 2: vault generate and import
 # ---------------------------------------------------------------------------
 #
 # Change Control
 # 2026-05-09  M.Lines   v3.1.0  Initial release. See README.md and CHANGELOG.md.
+# 2026-12-12  M.Lines   v4.0.0  Shared unlock (v3's copy here never counted failed
+#                               attempts); confirmation before replacing a vault;
+#                               plain error messages when a save fails.
 import sys
 from pathlib import Path
 
 import session_store
+import unlock_ui
 from store.credentials import (
     CredentialsData,
     save_credentials,
@@ -45,6 +49,7 @@ from transport.posteo import (
     download_vault,
     delete_transfer_vault,
     test_connection,
+    VAULT_FOLDER,
 )
 from util.random import (
     generate_bundle_id,
@@ -53,6 +58,8 @@ from util.random import (
 )
 from core.exceptions import WrongPassphraseError
 
+# Legacy name, kept so v3 transfer files are still found
+# (see Legacy identifiers in TECHNICAL_OVERVIEW.md).
 TRANSFER_FILE = "letterbox_transfer.txt"
 
 
@@ -65,7 +72,7 @@ def run(data_dir: Path, ui) -> None:
     Generate or import vault.
 
     Args:
-        data_dir: letterbox data directory
+        data_dir: the app's data directory
         ui:       UI helpers object
     """
     creds_path  = data_dir / "credentials.dat"
@@ -81,9 +88,10 @@ def run(data_dir: Path, ui) -> None:
         return
 
     # --- Unlock credentials ---
-    passphrase, salt, credentials = _unlock(creds_path, config_path, ui)
-    if passphrase is None:
+    session = unlock_ui.unlock(data_dir, ui, need_vault=False)
+    if session is None:
         return
+    passphrase, salt, credentials = session.passphrase, session.salt, session.credentials
 
     # --- Vault already exists? ---
     if vault_path.exists():
@@ -99,6 +107,8 @@ def run(data_dir: Path, ui) -> None:
             "Back",
         ])
         if choice == "3":
+            return
+        if not _confirm_replace(ui):
             return
         if choice == "1":
             _generate(data_dir, vault_path, config_path, creds_path,
@@ -128,82 +138,27 @@ def run(data_dir: Path, ui) -> None:
                     credentials, passphrase, salt, ui)
 
 
-# ---------------------------------------------------------------------------
-# Unlock credentials
-# ---------------------------------------------------------------------------
+def _confirm_replace(ui) -> bool:
+    """Ask before a new vault replaces the current one."""
+    ui.box("REPLACE VAULT?")
+    print()
+    print("  This permanently replaces your current vault.")
+    print("  You will no longer be able to send or receive with it,")
+    print("  and your contact must use the new vault too.")
+    print()
+    answer = input("  Type REPLACE to continue, or press Enter to cancel: ").strip()
+    if answer != "REPLACE":
+        print()
+        print("  Cancelled. Your vault is unchanged.")
+        ui.press_enter()
+        return False
+    return True
 
-def _unlock(creds_path, config_path, ui):
-    """
-    Load credentials using session passphrase if available, else prompt.
-    Returns (passphrase, salt, credentials) or (None, None, None).
-    """
-    import time
-    from core.constants import DURESS_PASSPHRASE, MAX_PASSPHRASE_ATTEMPTS
-    from store.config import lockout_wait_seconds
-    from store.wipe import wipe_all_data
 
-    config = read_config(config_path)
-    salt   = config.salt
-
-    # Use session passphrase if already set
-    if session_store.is_set():
-        try:
-            credentials = load_credentials(creds_path, session_store.get_passphrase(), salt)
-            return session_store.get_passphrase(), salt, credentials
-        except Exception:
-            session_store.clear()
-
-    while True:
-        passphrase = ui.enter_passphrase("Enter passphrase")
-
-        # Duress check -- fires instantly, before any delay or KDF work
-        if DURESS_PASSPHRASE and passphrase == DURESS_PASSPHRASE:
-            wipe_all_data(config_path.parent)
-            print()
-            print("  Wrong passphrase.")
-            return None, None, None
-
-        # Lockout guard
-        if failed_attempt_count(config_path) >= MAX_PASSPHRASE_ATTEMPTS:
-            wipe_all_data(config_path.parent)
-            print()
-            print("  Wrong passphrase.")
-            return None, None, None
-
-        # Enforce lockout delay before proceeding to KDF
-        wait = lockout_wait_seconds(config_path)
-        if wait > 0:
-            if wait >= 60:
-                wait_str = f"{wait // 60}m {wait % 60}s" if wait % 60 else f"{wait // 60}m"
-            else:
-                wait_str = f"{wait}s"
-            print(f"  Too many failed attempts. Wait {wait_str} before retrying.")
-            print()
-            time.sleep(wait)
-
-        try:
-            credentials = load_credentials(creds_path, passphrase, salt)
-            record_successful_login(config_path)
-            session_store.set(passphrase, salt, credentials)
-            return passphrase, salt, credentials
-        except WrongPassphraseError:
-            count = record_failed_attempt(config_path)
-            if count >= MAX_PASSPHRASE_ATTEMPTS:
-                wipe_all_data(config_path.parent)
-                print()
-                print("  Wrong passphrase.")
-            else:
-                remaining = MAX_PASSPHRASE_ATTEMPTS - count
-                print()
-                print("  Wrong passphrase.")
-                if remaining <= 2:
-                    print(f"  WARNING: {remaining} attempt(s) remaining before data wipe.")
-            print("  Press Enter to retry, or type q to quit.")
-            if input("  > ").strip().lower() == "q":
-                return None, None, None
-        except Exception as e:
-            print(f"\n  ERROR: {e}")
-            return None, None, None
+def _save_failed(ui, err):
+    print()
+    print(f"  ERROR: {err}")
+    ui.press_enter()
 
 
 # ---------------------------------------------------------------------------
@@ -243,11 +198,15 @@ def _generate(data_dir, vault_path, config_path, creds_path,
         vault.is_transfer  = True
         print()
         print("  Uploading encrypted vault transfer package...")
-        tmp_path = data_dir / "transfer_vault.tmp"
-        save_vault(vault, tmp_path, transfer_phrase, transfer_salt)
-        vault_bytes = tmp_path.read_bytes()
-        tmp_path.unlink()
-        vault.is_transfer = False
+        tmp_path = data_dir / "transfer_vault.out"
+        try:
+            save_vault(vault, tmp_path, transfer_phrase, transfer_salt)
+            vault_bytes = tmp_path.read_bytes()
+            tmp_path.unlink()
+        except Exception as e:
+            return _save_failed(ui, e)
+        finally:
+            vault.is_transfer = False
         try:
             upload_vault(vault_bytes, credentials)
             print("  Uploaded.")
@@ -257,8 +216,12 @@ def _generate(data_dir, vault_path, config_path, creds_path,
     else:
         transfer_path     = data_dir / TRANSFER_FILE
         vault.is_transfer = True
-        save_vault(vault, transfer_path, transfer_phrase, transfer_salt)
-        vault.is_transfer = False
+        try:
+            save_vault(vault, transfer_path, transfer_phrase, transfer_salt)
+        except Exception as e:
+            return _save_failed(ui, e)
+        finally:
+            vault.is_transfer = False
         print()
         print("  Transfer file saved:")
         print(f"  {TRANSFER_FILE}")
@@ -283,12 +246,19 @@ def _generate(data_dir, vault_path, config_path, creds_path,
 
     # --- Save personal vault ---
     credentials.folder = make_folder_name(bundle_id)
-    save_vault(vault, vault_path, passphrase, salt)
-    _reset_sequences(config_path)
-
-    # Update credentials with correct folder
-    save_credentials(creds_path, credentials, passphrase, salt)
+    try:
+        save_vault(vault, vault_path, passphrase, salt)
+        _reset_sequences(config_path)
+        # Update credentials with correct folder
+        save_credentials(creds_path, credentials, passphrase, salt)
+    except Exception as e:
+        print()
+        print("  The new vault could not be fully saved.")
+        print("  Generate it again once storage has been freed, and")
+        print("  tell your contact not to import the earlier one.")
+        return _save_failed(ui, e)
     session_store.set(passphrase, salt, credentials)
+    session_store.set_bundle_id(bundle_id)
 
     print()
     print("  ✦ Vault generated and saved.")
@@ -334,7 +304,8 @@ def _import(data_dir, vault_path, config_path, creds_path,
             print("  Place:")
             print(f"  {TRANSFER_FILE}")
             print()
-            print("  into the Letterbox documents folder,")
+            print("  into the app's data folder")
+            print("  (Pythonista 3 / Documents / letterbox),")
             print("  then select Continue.")
             print()
             ui.divider()
@@ -356,14 +327,20 @@ def _import(data_dir, vault_path, config_path, creds_path,
     bundle_id = vault.bundle_id
 
     # --- Save personal vault ---
-    reencrypt_vault(vault, vault_path, passphrase, salt)
-    _reset_sequences(config_path)
-
-    # Update credentials folder to match vault
     credentials.folder       = make_folder_name(bundle_id)
     credentials.is_initiator = False
-    save_credentials(creds_path, credentials, passphrase, salt)
+    try:
+        reencrypt_vault(vault, vault_path, passphrase, salt)
+        _reset_sequences(config_path)
+        # Update credentials folder to match vault
+        save_credentials(creds_path, credentials, passphrase, salt)
+    except Exception as e:
+        print()
+        print("  The vault could not be fully saved. Free some storage")
+        print("  space, then import again (the transfer is still there).")
+        return _save_failed(ui, e)
     session_store.set(passphrase, salt, credentials)
+    session_store.set_bundle_id(bundle_id)
 
     if use_posteo:
         print()
@@ -372,7 +349,7 @@ def _import(data_dir, vault_path, config_path, creds_path,
             dl_creds = CredentialsData(
                 username     = credentials.username,
                 password     = credentials.password,
-                folder       = "Letterbox-Setup",
+                folder       = VAULT_FOLDER,
                 is_initiator = False,
             )
             delete_transfer_vault(dl_creds)

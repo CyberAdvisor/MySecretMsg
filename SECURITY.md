@@ -1,118 +1,147 @@
 # Security
 
-## Cryptographic Design
+## Cryptographic design
 
-### Encryption
+### Message encryption
 
-Letterbox uses the **one-time pad** — the only provably information-theoretically secure cipher. A message encrypted with a truly random pad of the same length reveals nothing about the plaintext to an adversary with unlimited computational resources.
+My Secret Message uses the **one-time pad**, the only cipher proven to be information-theoretically secure. A message encrypted with truly random pad bytes, used once, reveals nothing about its text to an attacker, whatever computing power they have.
 
-Each message consumes exactly one pad. Pads are never reused. After use, pad bytes are immediately overwritten with zeros in the vault file.
+Each pad is 1,024 random bytes. The first 992 bytes are XORed with the message payload. Each message uses exactly one pad, and a pad is never used twice.
 
-### Key Derivation
+### Message authentication
 
-The vault and credentials files are encrypted at rest using:
+The last 32 bytes of each pad are a one-time key for an HMAC-SHA256 tag, truncated to 16 bytes. The tag covers the format byte, the vault ID, the pad number and the whole encrypted payload, including its random padding. The receiver checks the tag in constant time **before** decrypting anything. A message that fails is discarded, and the user is told to ask for it again.
 
-1. **PBKDF2-HMAC-SHA256** to derive a key from the passphrase and a random salt
-   - Personal vault: 200,000 iterations
-   - Transfer vault: 2,000,000 iterations (one-time cost for vault exchange)
-2. **SHA256 counter-mode keystream** XOR'd with the plaintext
-3. **HMAC-SHA256** of the ciphertext prepended to the file (authenticated encryption)
+Because the MAC key is secret and used only once, someone who can write to the shared Posteo folder cannot forge or alter a message, even if they know its text.
 
-The salt is stored in plaintext at the beginning of each encrypted file. This is standard practice — the salt's purpose is to prevent precomputation attacks, not to be secret.
+*Changed in 4.0.0:* version 3 used an unkeyed SHA-256 checksum inside the encrypted payload. Anyone who knew or guessed a message's text could replace it with other text and fix the checksum, without the pad.
 
-### Message Authentication
+### Pad erasure (forward secrecy)
 
-Every transmission includes a truncated HMAC tag derived from the pad material. This authenticates the message and detects tampering. A message that fails authentication is discarded without decryption.
+A pad's bytes are overwritten with random data in the vault as soon as the pad is taken: when a message is sent, and when a received message has been authenticated. The vault is saved before the message is transmitted or shown. A copy of the vault taken later can't decrypt any message already sent or received.
 
-### Subject Line Obfuscation
+*Changed in 4.0.0:* version 3 erased only send pads, so a later copy of the vault plus its passphrase could decrypt saved copies of received messages.
 
-The email subject line carries `HMAC(subject_key, pad_id)[:8]` as hex rather than the pad ID directly. This prevents a transport observer from inferring:
+### Stored files (vault and credentials)
 
-- How many messages have been exchanged
-- The order of messages
-- Which pad was used for a given message
+`vault.dat` and `credentials.dat` are encrypted at rest:
 
-The subject key is a 32-byte random value shared in the vault, unknown to any party who does not have the vault.
+1. **PBKDF2-HMAC-SHA256** derives a master key from your passphrase and a random salt.
+   - Personal vault and credentials: 200,000 iterations
+   - Transfer vault: 2,000,000 iterations (a one-time cost during the exchange)
+   - Separate purpose labels give the vault and credentials different keys, even with the same passphrase and salt.
+2. Separate encryption and MAC keys are derived from the master key.
+3. A **SHA-256 counter-mode keystream** using a **fresh random 16-byte nonce on every save** is XORed with the data.
+4. **HMAC-SHA256** covers the file tag, salt, nonce and ciphertext. It is checked before anything is decrypted.
 
-### Replay Protection
+Every save is written to a temporary file, read back and verified, and only then moved over the old file.
 
-The vault maintains a bitmap of used pads. A pad marked used cannot be used again — attempting to receive with a used pad raises an error and the message is discarded.
+*Changed in 4.0.0:* version 3 files had no nonce, so every save of the vault reused the same keystream. Someone holding two copies of `vault.dat` could see which pads had changed between them. Version 4 converts v3 files to the new format at the first unlock.
 
-### Rollback Detection
+### Subject and body metadata
 
-The config file maintains a send sequence counter. On each launch, the counter is compared to the number of used send pads in the vault. If the vault appears to have been restored from a backup (counter exceeds used pads), the app locks and requires data reset.
+The email subject is `msg-[vault ID]-[token]`, where the token is `HMAC(subject_key, pad number)[:8]`. The body holds the format byte, the vault ID and the encrypted payload. The pad number appears in neither, so an observer can't tell which pad a message used or the order messages were sent in.
+
+*Changed in 4.0.0:* version 3 carried the pad number unencrypted inside the body, which undid the subject-line hiding.
+
+### Replay protection
+
+The vault keeps a bitmap of used pads. A message for a pad that is already used is treated as a duplicate and removed from Posteo; it is never shown twice. A message using one of your own send pads is never accepted as incoming (your own messages are left in the folder for your contact).
+
+### Rollback detection
+
+Every send that uses a pad raises a send counter in `config.dat`. At every unlock, the number of used send pads in the vault is compared with this counter. If the vault shows fewer, it is an older copy, for example restored from a backup. Some of its "unused" send pads have already been used, so **sending is blocked**, with an explanation. Receiving still works. To send again, generate and exchange a new vault.
+
+*Changed in 4.0.0:* earlier documentation described this check, but version 3 never ran it.
+
+Limitation: if `config.dat` is restored from the same backup as the vault, they agree, and the check can't detect it.
+
+### Randomness
+
+All pads, salts, nonces, keys, vault IDs, padding and the pad assignment come from `os.urandom`, through `util/random.py` or `secrets`. *Changed in 4.0.0:* version 3 shuffled the pad assignment with Python's `random` module.
 
 ---
 
-## Threat Model Summary
+## Threat summary
 
 | Threat | Mitigation |
 |---|---|
-| Passive interception of messages | OTP — mathematically unbreakable |
-| Active tampering with messages | HMAC authentication — tampered messages discarded |
-| Replay of old messages | Pad bitmap — replayed messages rejected |
-| Vault file theft | PBKDF2 + HMAC — requires passphrase to decrypt |
-| Transfer vault interception | 2M PBKDF2 iterations + six-word phrase required |
-| Pad reuse | Pad erased immediately after use |
-| Vault restore from backup | Rollback detection via sequence counter |
-| Subject line metadata | HMAC obfuscation of pad ID |
-| Brute force unlock attempts | Escalating delays; wipe after 10 failures |
-| Coerced unlock | Optional duress passphrase triggers silent wipe |
+| Reading messages in transit or on Posteo | One-time pad |
+| Altering or forging messages | One-time MAC tag per message |
+| Replaying old messages | Pad bitmap |
+| Theft of `vault.dat` | PBKDF2 + encryption + HMAC; needs the passphrase |
+| Interception of the transfer vault | 2M PBKDF2 iterations + six-word phrase delivered separately |
+| Pad reuse | Pad marked used, erased and saved before sending |
+| A later copy of the vault | Used pads are erased, for sent and received messages |
+| Vault restored from a backup | Rollback check blocks sending |
+| Subject and body metadata | HMAC token; no pad number in the email |
+| Guessing the passphrase in the app | Escalating delays; wipe after 10 failures |
+| Coerced unlock | Optional duress passphrase |
 
-For the full threat model see [THREAT_MODEL.md](THREAT_MODEL.md).
-
----
-
-## Brute Force Protection
-
-Failed passphrase attempts trigger escalating delays enforced before the next attempt is accepted. The delay is based on the timestamp of the last failure stored in `config.dat` — it survives quit-and-restart.
-
-After 10 consecutive failures all data is wiped: `vault.dat`, `credentials.dat`, `history.db`, and `config.dat` are each overwritten with 3 passes of random data before deletion. The wipe response is "Wrong passphrase." — identical to any other failure.
+The full threat model is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ---
 
-## Duress Passphrase
+## Brute force protection
 
-An optional duress passphrase can be set in `core/constants.py`. Entering it at any unlock prompt silently wipes all data and returns "Wrong passphrase." — indistinguishable from a normal failed entry. The check fires before any delay or KDF work so it responds instantly regardless of the current lockout state.
+Failed passphrase attempts trigger escalating delays before the next attempt is accepted. The delay is based on the time of the last failure stored in `config.dat`, so it survives quitting and restarting. Every place in the app that asks for the passphrase applies the same rules.
+
+After 10 consecutive failures, all data files are overwritten with 3 passes of random data and deleted: `vault.dat`, `credentials.dat`, `config.dat`, the transfer file and any temporary files. The message shown is "Wrong passphrase.", the same as any other failure.
+
+**These limits only apply inside the app.** `config.dat` isn't encrypted, so someone with a copy of the files can reset the counter or simply try passphrases offline against `vault.dat`. Against that, only the passphrase strength and the PBKDF2 cost protect you.
 
 ---
 
-## Known Limitations
+## Duress passphrase
 
-### This is a proof of concept
+An optional duress passphrase can be set in `core/constants.py`. Entering it at any unlock prompt silently wipes all data and shows "Wrong passphrase.". The check runs before any delay or key derivation, so it responds instantly. Make sure it can never be the same as your real passphrase.
 
-Letterbox has not been audited by an independent security professional. It may contain implementation errors, design flaws, or vulnerabilities not identified during development.
+---
 
-### Passphrase security
+## Known limitations
 
-The passphrase is the only key protecting your vault and credentials at rest. A weak passphrase significantly weakens all security guarantees. Use a long, random passphrase and store it securely offline.
+### Not audited
 
-Letterbox enforces minimum passphrase requirements: at least 10 characters, one uppercase letter, and one non-alphanumeric character (space does not count). These are minimum requirements — a stronger passphrase is always better.
+This app has not been audited by an independent security professional. It may contain implementation errors, design flaws or vulnerabilities not found during development.
+
+### Passphrase strength
+
+Your passphrase is the only thing protecting your vault and Posteo details at rest. The app requires at least 10 characters, an uppercase letter and a symbol (a space doesn't count), but that is a minimum. A long, random passphrase is much stronger.
+
+### The passphrase is visible while you type
+
+Pythonista's console shows the passphrase as you type it. Only enter it when no one can see your screen.
 
 ### Physical device security
 
-If an adversary has physical access to an unlocked iPad, or to an iPad where the data directory is unencrypted, vault and credential files may be accessible. Enable a strong iPad passcode and ensure the device auto-locks.
+Use a strong iPad passcode and auto-lock. While the app is running and unlocked, the passphrase is in memory. The app clears it at every launch.
 
-### iCloud backup
+### Backups
 
-Letterbox data files (`vault.dat`, `credentials.dat`, `config.dat`) are stored in `This iPad / Pythonista 3 / Documents / letterbox /` — a local directory that is not affected by iCloud Drive. They are not backed up to iCloud.
+The data folder (`This iPad / Pythonista 3 / Documents / letterbox /`) isn't affected by iCloud Drive. However, an **iCloud Backup or computer backup of the iPad may include Pythonista's data**, and with it your encrypted vault. A backup copy is protected by your passphrase. If restored, it would also be an older vault, which the rollback check stops you sending from. [INSTALL.md](INSTALL.md) shows how to leave Pythonista out of iCloud Backup.
 
-The script files, including `constants.py`, may be stored in iCloud Drive if Pythonista's iCloud Drive is enabled. If a duress passphrase is set in `constants.py`, it will be readable in iCloud. Follow the installation instructions to move script files to local storage and disable iCloud Drive for Pythonista before setting a duress passphrase.
+### Script files in iCloud Drive
+
+If the script files are kept in iCloud Drive, a duress passphrase in `constants.py` is readable there. Follow the installation steps to move them to local storage before setting one.
+
+### Erasing data on flash storage
+
+Overwriting files and pads is best effort. Flash storage can keep old copies of data in places the app can't reach, so erasure isn't a cryptographic guarantee. iPad storage encryption, protected by your passcode, is the main protection here.
 
 ### Transfer vault
 
-The transfer vault (`letterbox_transfer.txt`) contains all pad material for both correspondents. It must be deleted from all devices and transfer media immediately after import. If intercepted along with the protection phrase, it gives full access to the vault.
+The transfer file or upload contains all pad material for both of you. Delete it from every device and transfer medium after import (the app deletes its own copy and the upload). Anyone with both the transfer copy and the phrase can read everything.
 
 ### Transport metadata
 
-Posteo can see that two parties are exchanging messages (the IMAP folder exists), the approximate time of each message, and the message size (fixed at 1,024 bytes). The subject line and content are protected. Use a Posteo account that cannot be linked to your real identity if this is a concern.
+Posteo, and anyone with access to the account, can see that the shared folder exists, when messages are added and how many there are. Every message is exactly the same size. Use a Posteo account that can't be linked to you if this matters.
 
 ### No anonymity
 
-Letterbox does not provide anonymity. It protects the content of communications, not the identities of the parties.
+The app protects what you say, not who you are.
 
 ---
 
-## Responsible Disclosure
+## Reporting a problem
 
-This is a personal proof-of-concept project. If you identify a security issue, please open a GitHub issue or contact the maintainer directly.
+This is a personal project. If you find a security issue, please open a GitHub issue or contact the maintainer.

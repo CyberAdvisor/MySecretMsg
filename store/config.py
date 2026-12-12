@@ -327,8 +327,8 @@ def update_vault_sequence(path: Path, sequence: int) -> None:
     Called each time a message is successfully sent.
 
     The sequence counter only ever increases. If the vault file is
-    restored from a backup, its internal sequence will be lower than
-    this stored value, triggering a VaultRollbackError on next load.
+    restored from a backup, it shows fewer used send pads than this
+    counter, and is_rolled_back() blocks sending at the next unlock.
 
     Raises:
         LetterboxError if sequence goes backwards -- this should
@@ -338,7 +338,7 @@ def update_vault_sequence(path: Path, sequence: int) -> None:
 
     if sequence < config.vault_sequence:
         raise LetterboxError(
-            f"Sequence counter went backwards: "
+            f"The send counter went backwards: "
             f"stored={config.vault_sequence}, "
             f"new={sequence}.\n"
             "This should never happen. Do not send messages."
@@ -348,8 +348,25 @@ def update_vault_sequence(path: Path, sequence: int) -> None:
     write_config(path, config)
 
 
+def is_rolled_back(path: Path, used_send_pads: int) -> bool:
+    """
+    Rollback check, run at every unlock.
+
+    Every send that consumes a pad raises vault_sequence by one, and the
+    vault records that pad as used. So the vault must show at least as
+    many used send pads as the counter. If it shows fewer, vault.dat is
+    an older copy (for example restored from a backup) and some of its
+    "unused" send pads were already used: sending from it could reuse a
+    pad, so the caller blocks sending.
+
+    Limitation: if config.dat is restored from the same backup as the
+    vault, the two agree and this check cannot see it.
+    """
+    return get_vault_sequence(path) > used_send_pads
+
+
 # ---------------------------------------------------------------------------
-# Existence check
+# Receive sequence and disclaimer
 # ---------------------------------------------------------------------------
 
 def get_recv_sequence(path: Path) -> int:

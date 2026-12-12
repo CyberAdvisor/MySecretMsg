@@ -1,6 +1,41 @@
 # Changelog
 
-All notable changes to Letterbox are documented here.
+All notable changes to My Secret Message (called Letterbox before 4.0.0) are documented here.
+
+---
+
+## [4.0.0] — 2026-12-12
+
+Renamed **My Secret Message**, part of the "My" family of free utilities, with a new vault logo. A security review found that several protections described in the documentation were missing or weaker than claimed. This release fixes them.
+
+**Both correspondents must update together** (see INSTALL.md, "Updating from 3.x to 4.0"). Existing vaults carry over, and no new vault exchange is needed.
+
+### Security fixes
+- **Messages are now really authenticated.** Each message carries a one-time HMAC-SHA256 tag keyed with 32 bytes of its pad, checked before decryption. Version 3 used an unkeyed SHA-256 checksum inside the encrypted payload, so anyone who could write to the shared Posteo folder and knew a message's text could replace it with other text. The documentation claimed HMAC authentication.
+- **Rollback detection is now enforced.** At every unlock, a vault with fewer used send pads than the send counter (for example one restored from a backup) blocks sending, with an explanation. Version 3 documented this check but never ran it, so a restored vault could reuse pads.
+- **Received pads are now erased.** Version 3 erased only send pads, so a later copy of the vault plus its passphrase could decrypt saved copies of received messages.
+- **The pad number is no longer sent in the email body.** Version 3 sent it unencrypted in the body, which undid the subject-line hiding.
+- **Vault and credentials files use a fresh nonce on every save,** with separate encryption and MAC keys. Version 3 reused the same keystream for every save.
+- **Every passphrase prompt now counts failed attempts.** Version 3's prompt in option 2 ignored wrong passphrases, so the delays and the wipe didn't apply there.
+- Pad assignment uses `secrets.SystemRandom` instead of the `random` module.
+- Each launch starts locked: a passphrase left in memory by an earlier run in Pythonista is cleared.
+- The wipe also removes the transfer file and temporary files.
+
+### Bug fixes
+- **Updating Posteo details (option 1) no longer breaks messaging.** Version 3 reset the message folder to the setup folder, so messages went where the contact never looked. Updating now needs the current passphrase and keeps the folder.
+- **Changing the passphrase now re-saves the vault too.** In version 3 the vault stayed on the old passphrase, and "press Enter to keep the existing one" didn't work. Version 4 recognises a vault left this way and asks for its passphrase once.
+- Messages are deleted from Posteo only after the vault is saved. Version 3 deleted them on download, so any failure afterwards lost them.
+- Replacing an existing vault (generate or import) now asks you to type REPLACE first.
+- A failed save now shows a plain message saying what to do, instead of an error dump.
+- Messages that arrive out of order are shown, with a note. Version 3 discarded them as "stale".
+
+### Changed
+- Message format 4: 1,013-byte transmissions, up to 985 characters per message (was 1,009). Version 3 messages are recognised and refused with "ask your contact to update".
+- File format 4 for `vault.dat`, `credentials.dat` and transfer vaults. v3 files are read and converted at the first unlock, and each save is verified before it replaces the old file.
+- New `unlock_ui.py`: one shared passphrase check instead of three copies.
+- The main menu no longer decrypts the whole vault every time it is shown.
+- The documentation has been corrected against the code (vault layout, authentication, erasure, iCloud Backup, lockout limits), and lists the legacy identifiers that keep the old name.
+- The test suite grew from 143 to 189 tests, including the v3 forgery, migration, rollback, erasure, credentials update and delete-after-save cases. The old rollback tests only checked arithmetic and have been replaced.
 
 ---
 

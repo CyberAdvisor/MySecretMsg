@@ -29,13 +29,19 @@
 # ---------------------------------------------------------------------------
 # 2026-05-02  M.Lines   Initial version
 # 2026-05-09  M.Lines   v3.1.0: v3.1.0 baseline release
+# 2026-12-12  M.Lines   v4.0.0: file format 4 with the salt stored in the file;
+#                               wrong passphrase raises WrongPassphraseError so it
+#                               counts toward the lockout; v3 files read for migration
 # ---------------------------------------------------------------------------
 
 import json
 from pathlib import Path
 
-from store.vault import derive_credentials_key, _encrypt, _decrypt
-from core.exceptions import CredentialsError
+from store.vault import (
+    derive_credentials_key, encrypt_blob, decrypt_blob, blob_salt,
+    _decrypt, write_verified,
+)
+from core.exceptions import CredentialsError, WrongPassphraseError
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +87,7 @@ class CredentialsData:
         self.password     = password
         self.folder       = folder
         self.is_initiator = is_initiator
+        self.file_format  = 4      # set to 3 by load_credentials for a v3 file
 
     def to_dict(self) -> dict:
         return {
@@ -122,6 +129,10 @@ def make_folder_name(bundle_id: int) -> str:
 
     Returns:
         folder name string e.g. 'Letterbox-a3f8c291'
+
+    The 'Letterbox-' prefix is the app's original name. It is kept so
+    existing Posteo folders keep working (see Legacy identifiers in
+    TECHNICAL_OVERVIEW.md).
     """
     return f'Letterbox-{bundle_id:08x}'
 
@@ -137,33 +148,28 @@ def save_credentials(
     salt:        bytes,
 ) -> None:
     """
-    Encrypt and write credentials to disk.
-
-    Writes atomically via temp file + rename.
-
-    Args:
-        path:        destination file path
-        credentials: CredentialsData to save
-        passphrase:  user's passphrase
-        salt:        32-byte salt from config
+    Encrypt and write credentials to disk in file format 4.
+    The salt is stored inside the file. The new file is read back and
+    verified before it replaces the old one.
 
     Raises:
         CredentialsError if the file cannot be written.
     """
     key       = derive_credentials_key(passphrase, salt)
     plaintext = json.dumps(credentials.to_dict()).encode('utf-8')
-    encrypted = _encrypt(plaintext, key)
+    data      = encrypt_blob(plaintext, key, salt)
 
-    tmp_path = path.with_suffix('.tmp')
+    def _verify(read_back: bytes) -> bool:
+        return decrypt_blob(read_back, key) == plaintext
+
     try:
-        tmp_path.write_bytes(encrypted)
-        tmp_path.rename(path)
+        write_verified(path, data, _verify)
     except Exception as e:
-        if tmp_path.exists():
-            tmp_path.unlink()
         raise CredentialsError(
-            f"Could not save credentials: {e}"
+            f"Your Posteo details could not be saved ({e}).\n"
+            "Free some storage space on this iPad, then try again."
         ) from e
+    credentials.file_format = 4
 
 
 def load_credentials(
@@ -174,48 +180,48 @@ def load_credentials(
     """
     Read and decrypt credentials from disk.
 
-    Args:
-        path:       credentials file path
-        passphrase: user's passphrase
-        salt:       32-byte salt from config
-
-    Returns:
-        CredentialsData
+    A format-4 file carries its own salt. A v3 file has none, so the
+    salt argument (from config.dat) is used for it.
 
     Raises:
-        CredentialsError if the file is missing, corrupt,
-        or the passphrase is wrong.
+        WrongPassphraseError if the passphrase is wrong (or the file
+                             was tampered with)
+        CredentialsError     if the file is missing or corrupt
     """
     if not path.exists():
         raise CredentialsError(
-            "Credentials file not found.\n"
-            "Has setup been completed?"
+            "Your Posteo details are missing.\n"
+            "Use option 1 to enter them again."
         )
 
     try:
         encrypted = path.read_bytes()
     except OSError as e:
         raise CredentialsError(
-            f"Could not read credentials file: {e}"
+            f"Could not read your saved Posteo details: {e}"
         ) from e
 
-    key       = derive_credentials_key(passphrase, salt)
-    plaintext = _decrypt(encrypted, key)
+    file_salt = blob_salt(encrypted)
+    if file_salt is not None:
+        plaintext   = decrypt_blob(encrypted, derive_credentials_key(passphrase, file_salt))
+        file_format = 4
+    else:
+        plaintext   = _decrypt(encrypted, derive_credentials_key(passphrase, salt))
+        file_format = 3
 
     if plaintext is None:
-        raise CredentialsError(
-            "Credentials could not be decrypted.\n"
-            "The passphrase may be incorrect or "
-            "the file may be corrupt."
-        )
+        raise WrongPassphraseError("Incorrect passphrase.")
 
     try:
-        data = json.loads(plaintext.decode('utf-8'))
-        return CredentialsData.from_dict(data)
-    except (json.JSONDecodeError, KeyError, ValueError) as e:
+        data  = json.loads(plaintext.decode('utf-8'))
+        creds = CredentialsData.from_dict(data)
+    except (json.JSONDecodeError, KeyError, ValueError, UnicodeDecodeError) as e:
         raise CredentialsError(
-            f"Credentials file is corrupt: {e}"
+            f"Your saved Posteo details are damaged ({e}).\n"
+            "Use option 1 to enter them again."
         ) from e
+    creds.file_format = file_format
+    return creds
 
 
 def credentials_exist(path: Path) -> bool:

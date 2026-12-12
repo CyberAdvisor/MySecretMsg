@@ -1,18 +1,22 @@
-# Letterbox
+# <img src="images/logo.svg" alt="" width="32" height="32" align="top"> My Secret Message
 
-**Secure one-time-pad correspondence for iPad**
+**Free, private one-time-pad messages for iPad**
 
-Letterbox is a proof-of-concept private messaging application built on information-theoretically secure one-time-pad encryption. Two parties share a vault of random pad material, exchange encrypted messages through a shared Posteo IMAP account, and achieve perfect forward secrecy with no reusable algorithms.
+My Secret Message lets two people exchange short private messages protected by a one-time pad, the only cipher that can't be broken by any amount of computing power. The two of you share a vault of random pad material and leave encrypted messages for each other in a Posteo mailbox you both use. Every message uses up one pad and is authenticated, so it can't be read or changed by anyone else.
+
+It is part of the "My" family of free utilities. Unlike the others, it is not a hosted web app: it runs in [Pythonista 3](https://apps.apple.com/app/pythonista-3/id1085978097) on your iPad.
+
+Formerly called **Letterbox**. Some file and folder names still use that name so existing vaults keep working (see [Legacy identifiers](TECHNICAL_OVERVIEW.md#legacy-identifiers)).
 
 ---
 
 ## Overview
 
 - **Platform:** iPad / Pythonista 3
-- **Encryption:** One-time pad (information-theoretically secure)
-- **Transport:** Posteo IMAP dead drop — no SMTP, no routing, no third-party servers
-- **Key exchange:** Physical vault transfer (USB, file, or Posteo upload)
-- **Version:** 3.3.0
+- **Encryption:** One-time pad, with a one-time MAC tag on every message
+- **Transport:** A shared Posteo mailbox used as a dead drop: messages are placed in a folder over IMAP, never sent as email
+- **Key exchange:** Vault transfer by file (USB, SD card, etc.) or through the Posteo mailbox, protected by a six-word phrase
+- **Version:** 4.0.0
 
 ---
 
@@ -20,15 +24,18 @@ Letterbox is a proof-of-concept private messaging application built on informati
 
 | Property | Detail |
 |---|---|
-| Confidentiality | Information-theoretically secure — cannot be broken by any computation |
-| Authentication | HMAC-SHA256 per message |
-| Key derivation | PBKDF2-HMAC-SHA256, 200,000 iterations (personal), 2,000,000 (transfer) |
-| Forward secrecy | Each pad used once and erased immediately after use |
-| Subject obfuscation | HMAC-based token hides pad identity from transport observer |
-| Replay protection | Pad bitmap — used pads cannot be reused |
-| Rollback detection | Sequence counter compared to vault state on each launch |
-| Brute force protection | Escalating delays after failed unlock attempts; wipe after 10 failures |
-| Duress wipe | Optional duress passphrase triggers silent data wipe |
+| Confidentiality | One-time pad: information-theoretically secure while pads stay secret and are never reused |
+| Authentication | One-time HMAC-SHA256 tag per message, keyed with 32 bytes of that message's pad; checked before anything is decrypted |
+| Forward secrecy | Each pad's bytes are erased from the vault as soon as it is used, for sent and received messages |
+| Stored files | Vault and credentials: PBKDF2-HMAC-SHA256 (200,000 iterations), SHA-256 keystream with a fresh nonce on every save, HMAC-SHA256 |
+| Transfer vault | Same, with 2,000,000 PBKDF2 iterations and a six-word phrase (~57 bits) |
+| Subject and body metadata | The email shows only the vault ID and an HMAC token; the pad number is not visible in the subject or the body |
+| Replay protection | Pad bitmap: a used pad is never accepted again |
+| Rollback detection | At every unlock, the vault's used send pads are compared with the send counter; an older vault copy blocks sending |
+| Brute force | Escalating delays after failed unlock attempts in the app; all data wiped after 10 failures |
+| Duress wipe | Optional duress passphrase silently wipes all data |
+
+What these protections do and don't cover is set out in [SECURITY.md](SECURITY.md) and [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ---
 
@@ -36,132 +43,38 @@ Letterbox is a proof-of-concept private messaging application built on informati
 
 ```
 main.py                 Entry point, UI helpers, top-level menu
-credentials_ui.py       Module 1: Posteo credentials and passphrase
-vault_ui.py             Module 2: Vault generation and import
-messages_ui.py          Module 3: Send and receive messages
-session_store.py        In-session passphrase cache
+credentials_ui.py       Option 1: Posteo details and passphrase
+vault_ui.py             Option 2: vault generation and import
+messages_ui.py          Option 3: send and receive messages
+unlock_ui.py            Passphrase check, lockout, migration, rollback check
+session_store.py        In-memory passphrase cache for one run
 
 core/
-  constants.py          Protocol constants
+  constants.py          Protocol constants (single source of truth)
   exceptions.py         Exception hierarchy
-  message.py            OTP encrypt / decrypt
-  pad.py                Pad lifecycle, subject token functions
+  message.py            One-time-pad encryption and message authentication
+  pad.py                Pad lifecycle and subject tokens
 
 store/
-  vault.py              Vault format, key derivation, pad data
-  config.py             Sequence counters, session state
-  credentials.py        Encrypted Posteo credentials
+  vault.py              Vault format, key derivation, encrypted file format
+  config.py             Counters, failed attempts, rollback check
+  credentials.py        Encrypted Posteo details
+  wipe.py               Secure wipe
 
 transport/
-  posteo.py             IMAP dead drop transport
+  posteo.py             IMAP dead drop
 
 util/
-  random.py             All randomness in one place
+  random.py             All randomness (os.urandom)
+
+images/logo.svg         App logo
 ```
 
 ---
 
-## Dependency Chain
+## Using it
 
-```
-[1] Enter / Update Posteo Credentials
-        ↓
-[2] Generate / Import OTP Vault
-        ↓
-[3] Send / Receive Messages
-```
-
-Options 2 and 3 require their prerequisites to be completed first. The app checks and redirects if prerequisites are missing.
-
----
-
-## First Run
-
-1. Launch Letterbox
-2. Read and agree to the disclaimer
-3. Select **[1] Enter / Update Posteo Credentials**
-   - Enter your shared Posteo email address and app password
-   - Set your passphrase — this protects your vault and credentials
-4. Select **[2] Generate / Import OTP Vault**
-   - **Alice:** Generate a new vault, transfer to Bob
-   - **Bob:** Import vault using the protection phrase
-5. Select **[3] Send / Receive Messages**
-
----
-
-## Vault Exchange
-
-**Alice (initiator):**
-1. Select Generate → choose Posteo or Digital File
-2. Vault uploads to Posteo or saves as `letterbox_transfer.txt`
-3. Six-word protection phrase is displayed — write it down
-4. Deliver the phrase to Bob through a separate channel
-
-**Bob (recipient):**
-1. Select Import → choose Posteo or Digital File
-2. Place `letterbox_transfer.txt` in the Letterbox documents folder (if digital file)
-3. Enter the six-word protection phrase
-4. Vault is decrypted, Bob's personal copy saved, transfer file deleted
-
----
-
-## Vault Format
-
-```
-File:      [SALT: 32][HMAC: 32][CIPHERTEXT: ~5MB]
-Plaintext: [MAGIC][CHECKSUM][VERSION][COUNT][PAD_SIZE][BUNDLE_ID]
-           [SEND_PADS][INDEX][FLAGS][SUBJECT_KEY][TOKEN_TABLE][PAD_DATA]
-```
-
-- 5,000 total pads — 2,500 per correspondent
-- Each pad: 1,024 bytes
-- Total pad data: ~5MB
-- Token table: 40KB (pre-computed HMAC lookup for O(1) receive)
-- Personal vault encrypted with PBKDF2 + SHA256-keystream + HMAC
-- Transfer vault encrypted with 10× more PBKDF2 iterations
-
----
-
-## Message Format
-
-```
-[BUNDLE_ID: 4][PAD_ID: 4][TYPE: 1][SEQUENCE: 4][CHECKSUM: 8]
-[CONTENT_LEN: 2][CONTENT: N][PADDING: R]
-```
-
-- Fixed size: 1,032 bytes (8-byte outer header + 1,024-byte encrypted payload)
-- Maximum message content: ~1,009 bytes (~1,009 characters)
-- Entire frame XOR-encrypted with pad bytes
-- Authenticated with HMAC-SHA256
-
----
-
-## Subject Line Obfuscation
-
-The email subject line carries an obfuscated pad identifier:
-
-```
-msg-[bundle_id_hex]-[subject_token_hex]
-```
-
-`subject_token = HMAC(subject_key, pad_id)[:8]` as hex (16 characters)
-
-- `subject_key` is a 32-byte random key shared in the vault
-- The token is pre-computed for all 5,000 pads at vault generation
-- Stored as a lookup table `{token: pad_id}` for O(1) receive lookup
-- Observers cannot infer pad identity or message count from the subject line
-
----
-
-## Session Management
-
-The passphrase is asked once per session — in whichever option is used first — then cached in memory via `session_store.py`. It is never written to disk. On exit, the session is discarded.
-
----
-
-## Setup Progress
-
-The main menu shows a ✓ next to steps 1 and 2 once completed:
+The main menu has three steps, in order:
 
 ```
   [1] Enter / Update Posteo Credentials  ✓
@@ -170,42 +83,103 @@ The main menu shows a ✓ next to steps 1 and 2 once completed:
   [4] Exit
 ```
 
-Step 1 is marked complete when `credentials.dat` exists. Step 2 when `vault.dat` exists.
+A ✓ appears once a step is done. Options 2 and 3 tell you if an earlier step is missing.
+
+### First run
+
+1. Launch the app (`main.py`) and agree to the disclaimer.
+2. **[1]** Enter the shared Posteo email address and its app password, then set your passphrase. The passphrase protects your vault and your Posteo details on this iPad. There is no way to recover it.
+3. **[2]** One of you generates a vault, and the other imports it (see below).
+4. **[3]** Send and receive messages.
+
+Option 1 can be used again later to update the Posteo login or to change your passphrase. Both need your current passphrase.
+
+### Vault exchange
+
+**The person who generates (Alice):**
+1. Choose Generate, then Posteo Exchange or Digital File Exchange.
+2. The vault is uploaded to the Posteo mailbox or saved as `letterbox_transfer.txt`.
+3. A six-word protection phrase is shown. Write it down.
+4. Give the phrase to Bob separately from the file, ideally in person.
+
+**The person who imports (Bob):**
+1. Choose Import, then the same exchange method.
+2. For a file: put `letterbox_transfer.txt` in `Pythonista 3 / Documents / letterbox /`.
+3. Enter the six-word phrase.
+4. Bob's own copy is saved under his passphrase, and the transfer copy is deleted.
+
+Generating or importing when you already have a vault asks you to type REPLACE first. The old vault can't be used afterwards.
+
+### Messages
+
+- Up to 985 characters per message (fewer for non-English text, which takes more bytes).
+- Each vault holds 2,500 messages for each of you. The app warns you when pads run low.
+- Received messages are shown once, then cleared. They are removed from Posteo only after your vault has been saved.
 
 ---
 
-## Brute Force Protection
+## Message format (version 4)
 
-Letterbox enforces escalating delays and a hard wipe limit on failed passphrase attempts:
+```
+[FORMAT: 1][BUNDLE_ID: 4][ENCRYPTED PAYLOAD: 992][TAG: 16]   = 1,013 bytes, always
+Payload: [TYPE: 1][SEQUENCE: 4][CONTENT_LEN: 2][CONTENT: N][RANDOM PADDING]
+```
 
-| Attempt | Delay before next attempt |
+Each 1,024-byte pad provides 992 bytes for the one-time pad and a 32-byte one-time MAC key. Full details are in [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md).
+
+---
+
+## Upgrading from 3.x
+
+Version 4 changes the message format, so **both of you must update before your next message**:
+
+- Your existing vault carries over. You don't need to exchange a new one.
+- On first unlock, version 4 converts your vault and Posteo details to the new file format automatically.
+- A message sent by version 3 can't be read by version 4. You'll see "This message was sent by an older version (3.x)", meaning your contact still needs to update and send it again.
+- Version 3 can't read messages from version 4. A contact still on version 3 won't receive them.
+
+See [INSTALL.md](INSTALL.md#updating) for the steps.
+
+---
+
+## Brute force protection
+
+| Failed attempt | Delay before the next attempt |
 |---|---|
 | 1–5 | None |
 | 6 | 30 seconds |
 | 7 | 1 minute |
-| 8 | 5 minutes — WARNING: 2 attempts remaining |
-| 9 | 30 minutes — WARNING: 1 attempt remaining |
+| 8 | 5 minutes (warning: 2 attempts left) |
+| 9 | 30 minutes (warning: 1 attempt left) |
 | 10 | All data wiped |
 
-Delays are enforced even after quit-and-restart — the timestamp is stored in `config.dat`.
+Delays survive quitting and restarting. They protect the app itself. Someone who copies `vault.dat` off the iPad can try passphrases without these limits, so a strong passphrase still matters (see [SECURITY.md](SECURITY.md)).
 
 ---
 
-## Duress Passphrase
+## Duress passphrase
 
-Letterbox supports an optional duress passphrase. If set, entering it at any unlock prompt immediately wipes all vault data, credentials, and config — then returns "Wrong passphrase." as if nothing happened.
-
-To enable, edit `core/constants.py` at the top of the file:
+If you set a duress passphrase, entering it at any unlock prompt wipes all data and shows "Wrong passphrase.", the same as a normal failed attempt. To set it, edit the top of `core/constants.py`:
 
 ```python
 DURESS_PASSPHRASE = "your duress phrase here"
 ```
 
-Rules:
-- Must differ from your real passphrase
-- Stored in plaintext in `constants.py` — do not use a passphrase used elsewhere
-- Set to `None` to disable (default)
-- The duress check fires instantly, before any delay or KDF work
+- It must differ from your real passphrase.
+- It is stored in plain text in `constants.py`. Follow the iCloud steps in [INSTALL.md](INSTALL.md) first.
+- Set it to `None` to turn it off (the default).
+
+---
+
+## Development
+
+```bash
+python3 test_letterbox.py               # full test suite, no network needed
+python3 main.py --data data/alice       # a throwaway data folder per person
+python3 main.py --data data/bob
+```
+
+Standard library only. Runs on Python 3.9 or later (Pythonista 3 uses 3.10).
 
 ---
 
@@ -213,19 +187,9 @@ Rules:
 
 See [INSTALL.md](INSTALL.md).
 
----
-
-## Security Considerations
-
-See [SECURITY.md](SECURITY.md) and [THREAT_MODEL.md](THREAT_MODEL.md).
-
----
-
 ## Disclaimer
 
-This project is an experimental proof of concept provided "as is," without warranty of any kind. See [DISCLAIMER.md](DISCLAIMER.md) for the full text.
-
----
+Provided "as is", without warranty of any kind. It has not been independently audited. See [DISCLAIMER.md](DISCLAIMER.md).
 
 ## License
 

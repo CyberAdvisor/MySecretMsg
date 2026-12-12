@@ -1,52 +1,59 @@
 # ---------------------------------------------------------------------------
-# Letterbox v3.1.0
+# My Secret Message v4.0.0
 # messages_ui.py -- Module 3: send and receive messages
 # ---------------------------------------------------------------------------
 #
 # Change Control
 # 2026-05-09  M.Lines   v3.1.0  Initial release. See README.md and CHANGELOG.md.
-import sys
+# 2026-12-12  M.Lines   v4.0.0  Shared unlock (lockout, migration, rollback check);
+#                               send blocked after a rollback; pads erased on
+#                               receive; messages deleted from Posteo only after
+#                               they are saved; plain error messages for every
+#                               save failure; out-of-order messages shown, not dropped.
+
 from pathlib import Path
 
 import session_store
-from store.credentials import (
-    load_credentials,
-    credentials_exist,
-)
+import unlock_ui
+from store.credentials import credentials_exist
 from store.vault import load_vault, save_vault
 from store.config import (
-    read_config,
-    record_successful_login,
     get_vault_sequence,
     update_vault_sequence,
     get_recv_sequence,
     update_recv_sequence,
 )
-from core.constants import MAX_CONTENT_BYTES, PAD_COUNT, APP_VERSION
+from core.constants import MAX_CONTENT_BYTES, APP_NAME, APP_VERSION
 from core.exceptions import (
-    WrongPassphraseError,
     PadExhaustedError,
     PadAlreadyUsedError,
-    PadReplayError,
-    DecryptionError,
     VaultPersistError,
     PosteoConnectionError,
     SendError,
     ReceiveError,
+    LegacyMessageError,
+    MessageAuthenticationError,
+    TransmissionSizeError,
 )
-from core.message import encrypt_message, decrypt_message, parse_header
+from core.message import encrypt_message, decrypt_message, check_format
 from core.pad import (
     reserve_send_pad,
     confirm_pad_used,
     lookup_receive_pad_v3,
     check_pad_warning,
-    make_subject_token,
 )
-from transport.posteo import (
-    post_message,
-    collect_messages,
+from transport.posteo import post_message, collect_messages, delete_messages
+
+
+ROLLBACK_TEXT = (
+    "  Sending is blocked: your vault file is older than this app's\n"
+    "  record of sent messages. It was probably restored from a backup,\n"
+    "  and some of its unused pads have already been used. Sending from\n"
+    "  it could reuse a pad, which would expose your messages.\n"
+    "\n"
+    "  You can still receive messages. To send again, generate a new\n"
+    "  vault (option 2) and exchange it with your contact."
 )
-from util.random import generate_salt
 
 
 # ---------------------------------------------------------------------------
@@ -54,22 +61,15 @@ from util.random import generate_salt
 # ---------------------------------------------------------------------------
 
 def run(data_dir: Path, ui) -> None:
-    """
-    Send and receive messages.
-
-    Args:
-        data_dir: letterbox data directory
-        ui:       UI helpers object
-    """
+    """Send and receive messages."""
     creds_path  = data_dir / "credentials.dat"
     config_path = data_dir / "config.dat"
     vault_path  = data_dir / "vault.dat"
 
-    # --- Prerequisite checks ---
     if not credentials_exist(creds_path):
         print()
-        print("  No credentials found.")
-        print("  Please set up Posteo credentials first (option 1).")
+        print("  No Posteo details found.")
+        print("  Please enter them first (option 1).")
         ui.press_enter()
         return
 
@@ -80,25 +80,25 @@ def run(data_dir: Path, ui) -> None:
         ui.press_enter()
         return
 
-    # --- Unlock ---
-    passphrase, salt, vault, credentials = _unlock(
-        vault_path, creds_path, config_path, ui
-    )
-    if passphrase is None:
+    session = unlock_ui.unlock(data_dir, ui, need_vault=True)
+    if session is None:
         return
 
-    # --- Messaging menu ---
-    while True:
-        send_remaining = vault.remaining_send_pads()
-        recv_ids       = set(range(PAD_COUNT)) - vault.send_pads
-        recv_remaining = sum(1 for pid in recv_ids if not vault.index[pid])
+    if session.send_blocked:
+        ui.box("VAULT OUT OF DATE")
+        print()
+        print(ROLLBACK_TEXT)
+        ui.press_enter()
 
-        ui.box("LETTERBOX")
-        print("  Secure OTP Correspondence".center(ui.BOX_WIDTH + 2))
+    while True:
+        vault = session.vault
+        ui.box(APP_NAME.upper())
         print(f"  v{APP_VERSION} · {vault.bundle_id:08x}".center(ui.BOX_WIDTH + 2))
         print()
-        print(f"  Send pads remaining:    {send_remaining:,}")
-        print(f"  Receive pads remaining: {recv_remaining:,}")
+        print(f"  Send pads remaining:    {vault.remaining_send_pads():,}")
+        print(f"  Receive pads remaining: {vault.remaining_receive_pads():,}")
+        if session.send_blocked:
+            print("  Sending is blocked (vault out of date).")
         ui.divider()
 
         warning = check_pad_warning(vault)
@@ -110,130 +110,28 @@ def run(data_dir: Path, ui) -> None:
         choice = ui.menu(["Send Message", "Check Mail", "Back"])
 
         if choice == "1":
-            _send(vault, vault_path, config_path, credentials,
-                  passphrase, salt, ui)
-
+            _send(session, vault_path, config_path, ui)
         elif choice == "2":
-            _check_mail(vault, vault_path, config_path, credentials,
-                        passphrase, salt, ui)
-
+            _check_mail(session, vault_path, config_path, ui)
         elif choice == "3":
             return
 
-        # Reload vault after each operation
+        # Reload the vault from disk so the screen always shows what is
+        # saved, including after a failed save left memory out of step.
         try:
-            vault = load_vault(vault_path, passphrase)
-        except Exception:
-            pass
-
-
-# ---------------------------------------------------------------------------
-# Unlock
-# ---------------------------------------------------------------------------
-
-def _unlock(vault_path, creds_path, config_path, ui):
-    """Unlock vault and credentials. Returns (passphrase, salt, vault, creds) or Nones."""
-    import time
-    from core.constants import DURESS_PASSPHRASE, MAX_PASSPHRASE_ATTEMPTS
-    from store.config import (
-        record_failed_attempt, failed_attempt_count, lockout_wait_seconds
-    )
-    from store.wipe import wipe_all_data
-
-    config = read_config(config_path)
-    salt   = config.salt
-
-    # Reuse session passphrase if already set
-    if session_store.is_set():
-        try:
-            vault = load_vault(vault_path, session_store.get_passphrase())
-            credentials = session_store.get_credentials() or load_credentials(
-                creds_path, session_store.get_passphrase(), salt
-            )
-            print("  Vault unlocked.")
-            return session_store.get_passphrase(), salt, vault, credentials
-        except Exception:
-            session_store.clear()
-
-    while True:
-        passphrase = ui.enter_passphrase("Enter vault passphrase")
-        print()
-
-        # Duress check -- fires instantly, before any delay or KDF work
-        if DURESS_PASSPHRASE and passphrase == DURESS_PASSPHRASE:
-            wipe_all_data(config_path.parent)
-            print("  Wrong passphrase.")
-            return None, None, None, None
-
-        # Lockout guard -- in case config was restored from backup
-        if failed_attempt_count(config_path) >= MAX_PASSPHRASE_ATTEMPTS:
-            wipe_all_data(config_path.parent)
-            print("  Wrong passphrase.")
-            return None, None, None, None
-
-        # Enforce lockout delay before proceeding to KDF
-        wait = lockout_wait_seconds(config_path)
-        if wait > 0:
-            if wait >= 60:
-                wait_str = f"{wait // 60}m {wait % 60}s" if wait % 60 else f"{wait // 60}m"
-            else:
-                wait_str = f"{wait}s"
-            print(f"  Too many failed attempts. Wait {wait_str} before retrying.")
-            print()
-            time.sleep(wait)
-
-        print("  Decrypting vault...")
-        print("  Verifying integrity...")
-
-        try:
-            vault = load_vault(vault_path, passphrase)
-        except WrongPassphraseError:
-            count = record_failed_attempt(config_path)
-            if count >= MAX_PASSPHRASE_ATTEMPTS:
-                wipe_all_data(config_path.parent)
-                print()
-                print("  Wrong passphrase.")
-            else:
-                remaining = MAX_PASSPHRASE_ATTEMPTS - count
-                print()
-                print("  Wrong passphrase.")
-                if remaining <= 2:
-                    print(f"  WARNING: {remaining} attempt(s) remaining before data wipe.")
-            print("  Press Enter to retry, or type q to quit.")
-            if input("  > ").strip().lower() == "q":
-                return None, None, None, None
-            continue
+            session.vault = load_vault(vault_path, session.passphrase)
         except Exception as e:
-            print(f"\n  ERROR: {e}")
-            return None, None, None, None
-
-        try:
-            credentials = load_credentials(creds_path, passphrase, salt)
-        except Exception as e:
-            print(f"\n  ERROR loading credentials: {e}")
-            return None, None, None, None
-
-        record_successful_login(config_path)
-        session_store.set(passphrase, salt, credentials)
-        print("  Vault unlocked.")
-        return passphrase, salt, vault, credentials
+            print(f"\n  ERROR: The vault could not be reopened: {e}")
+            ui.press_enter()
+            return
 
 
 # ---------------------------------------------------------------------------
 # Send
 # ---------------------------------------------------------------------------
 
-def _send(vault, vault_path, config_path, credentials, passphrase, salt, ui):
-
-    if vault.remaining_send_pads() == 0:
-        ui.box("SEND UNAVAILABLE")
-        print()
-        print("  No remaining send pads.")
-        print("  This vault can no longer send messages.")
-        print("  Generate and exchange a new vault to continue.")
-        ui.press_enter("Press Enter to return.")
-        return
-
+def _compose(ui):
+    """Let the user write and review a message. Returns the text or None."""
     while True:
         ui.box("SEND MESSAGE")
         print()
@@ -258,8 +156,7 @@ def _send(vault, vault_path, config_path, credentials, passphrase, salt, ui):
                     last_was_blank = True
                     lines.append(line)
                     continue
-                else:
-                    last_was_blank = False
+                last_was_blank = False
 
                 candidate     = "\n".join(lines + [line])
                 candidate_len = len(candidate.encode("utf-8"))
@@ -271,35 +168,36 @@ def _send(vault, vault_path, config_path, credentials, passphrase, salt, ui):
                     print()
                     ch = ui.menu(["Start over", "Truncate to fit", "Cancel"])
                     if ch == "1":
+                        lines = None
                         break
-                    elif ch == "3":
-                        return
-                    elif ch == "2":
-                        cb = candidate.encode("utf-8")
-                        tr = cb[:MAX_CONTENT_BYTES].decode("utf-8", errors="ignore")
-                        lb = max(tr.rfind(" "), tr.rfind("\n"))
-                        if lb > 0:
-                            tr = tr[:lb]
-                        lines = tr.split("\n")
-                        break
-                    continue
+                    if ch == "3":
+                        return None
+                    cb = candidate.encode("utf-8")
+                    tr = cb[:MAX_CONTENT_BYTES].decode("utf-8", errors="ignore")
+                    lb = max(tr.rfind(" "), tr.rfind("\n"))
+                    if lb > 0:
+                        tr = tr[:lb]
+                    lines = tr.split("\n")
+                    break
 
                 lines.append(line)
-                used      = len("\n".join(lines).encode("utf-8"))
-                remaining = MAX_CONTENT_BYTES - used
+                remaining = MAX_CONTENT_BYTES - len("\n".join(lines).encode("utf-8"))
                 if not warned_low and remaining <= 100:
                     print(f"  [{remaining} characters remaining]")
                     warned_low = True
 
         except KeyboardInterrupt:
             print("\n\n  Cancelled.")
-            return
+            return None
+
+        if lines is None:
+            continue      # start over
 
         if not lines or all(ln == "" for ln in lines):
             print()
             print("  Nothing written.")
             ui.press_enter()
-            return
+            return None
 
         content = "\n".join(lines)
 
@@ -312,23 +210,52 @@ def _send(vault, vault_path, config_path, credentials, passphrase, salt, ui):
         print()
         ch = ui.menu(["Send", "Rewrite", "Cancel"])
         if ch == "3":
-            return
-        if ch == "2":
-            continue
-        break
+            return None
+        if ch == "1":
+            return content
 
-    # --- Encrypt and send ---
+
+def _send(session, vault_path, config_path, ui):
+    vault = session.vault
+
+    if session.send_blocked:
+        ui.box("SEND UNAVAILABLE")
+        print()
+        print(ROLLBACK_TEXT)
+        ui.press_enter()
+        return
+
+    if vault.remaining_send_pads() == 0:
+        ui.box("SEND UNAVAILABLE")
+        print()
+        print("  No send pads left: this vault can no longer send.")
+        print("  You can still receive. Generate and exchange a new")
+        print("  vault (option 2) to keep sending.")
+        ui.press_enter()
+        return
+
+    content = _compose(ui)
+    if content is None:
+        return
+
     print()
     print("  Preparing secure transmission...")
 
+    # 1. Take a pad: marked used and erased in the vault (in memory).
     try:
         pad_id, pad_bytes = reserve_send_pad(vault)
     except PadExhaustedError as e:
         print(f"\n  ERROR: {e}")
+        ui.press_enter()
         return
 
-    bundle_id = vault.bundle_id
-    send_seq  = get_vault_sequence(config_path) + 1
+    try:
+        send_seq = get_vault_sequence(config_path) + 1
+    except Exception as e:
+        print(f"\n  ERROR: Your settings file could not be read ({e}).")
+        print("  Nothing was sent.")
+        ui.press_enter()
+        return
 
     try:
         transmission = encrypt_message(
@@ -336,45 +263,50 @@ def _send(vault, vault_path, config_path, credentials, passphrase, salt, ui):
             sequence  = send_seq,
             pad_id    = pad_id,
             pad_bytes = pad_bytes,
-            bundle_id = bundle_id,
+            bundle_id = vault.bundle_id,
         )
     except Exception as e:
-        vault.index[pad_id] = False  # unreserve
-        print(f"\n  ERROR: Could not encrypt: {e}")
+        print(f"\n  ERROR: The message could not be encrypted: {e}")
+        print("  Nothing was sent.")
+        ui.press_enter()
         return
 
+    # 2. Save the vault BEFORE transmitting, so the pad can never be
+    #    used again even if the app stops from here on.
     try:
-        save_vault(vault, vault_path, passphrase, salt)
+        save_vault(vault, vault_path, session.passphrase, session.salt)
     except VaultPersistError as e:
-        print(f"\n  CRITICAL: {e}")
+        print(f"\n  ERROR: {e}")
+        ui.press_enter()
         return
 
-    print("  Uploading...")
+    # 3. Count the send (keeps the rollback check in step with the vault).
+    try:
+        update_vault_sequence(config_path, send_seq)
+    except Exception as e:
+        print(f"\n  ERROR: Your settings file could not be updated ({e}).")
+        print("  Nothing was sent. Free some storage space and try again.")
+        ui.press_enter()
+        return
 
+    # 4. Transmit.
+    print("  Uploading...")
     try:
         post_message(
             transmission = transmission,
-            bundle_id    = bundle_id,
+            bundle_id    = vault.bundle_id,
             pad_id       = pad_id,
             subject_key  = vault.subject_key,
-            credentials  = credentials,
+            credentials  = session.credentials,
         )
-    except (SendError, PosteoConnectionError):
+    except (SendError, PosteoConnectionError) as e:
         print()
-        print("  WARNING:")
-        print("  Transmission upload failed.")
-        print("  The message was not delivered.")
-        print("  The send pad was permanently consumed.")
-        print("  Recreate the message and send it again.")
-        vault.erase_pad(pad_id)
-        save_vault(vault, vault_path, passphrase, salt)
-        update_vault_sequence(config_path, send_seq)
+        print("  The message was NOT delivered.")
+        print(f"  {e}")
+        print("  Its pad has been used up, for safety. Check your internet")
+        print("  connection, then write the message again and send it.")
         ui.press_enter("Press Enter to continue.")
         return
-
-    vault.erase_pad(pad_id)
-    save_vault(vault, vault_path, passphrase, salt)
-    update_vault_sequence(config_path, send_seq)
 
     print("  Transmission complete.")
     ui.press_enter("Press Enter to return.")
@@ -384,110 +316,135 @@ def _send(vault, vault_path, config_path, credentials, passphrase, salt, ui):
 # Check mail
 # ---------------------------------------------------------------------------
 
-def _check_mail(vault, vault_path, config_path, credentials, passphrase, salt, ui):
+def _warn(ui, *lines):
+    print()
+    print("  WARNING:")
+    for ln in lines:
+        print(f"  {ln}")
+    ui.press_enter()
+
+
+def _check_mail(session, vault_path, config_path, ui):
+    vault = session.vault
 
     print()
     print("  Checking mail...")
 
-    bundle_id = vault.bundle_id
-
+    own_tokens = {t for t, pid in vault.token_table.items() if pid in vault.send_pads}
     try:
-        results = collect_messages(
-            bundle_id       = bundle_id,
-            credentials     = credentials,
-            own_token_table = {
-                token for token, pid in vault.token_table.items()
-                if pid in vault.send_pads
-            },
+        items = collect_messages(
+            bundle_id       = vault.bundle_id,
+            credentials     = session.credentials,
+            own_token_table = own_tokens,
         )
     except (PosteoConnectionError, ReceiveError) as e:
         print(f"\n  ERROR: Could not check mail: {e}")
         ui.press_enter()
         return
 
-    if not results:
+    if not items:
         print("  No new messages.")
         ui.press_enter()
         return
 
-    print(f"  {len(results)} message{'s' if len(results) > 1 else ''} received.")
+    finished = []    # UIDs dealt with that need no saving (duplicates, unusable)
+    accepted = []    # (uid, pad_id, msg) authenticated and decrypted
 
-    expected_seq = get_recv_sequence(config_path) + 1
+    for item in items:
+        uid, token, transmission = item['uid'], item['token'], item['transmission']
 
-    for token, transmission in results:
-
-        # O(1) lookup using pre-computed token table
-        pad_id = vault.token_table.get(token)
-
-        if pad_id is None:
-            print()
-            print("  WARNING:")
-            print("  Could not identify pad for a received message.")
-            print("  Message discarded.")
-            ui.press_enter()
+        if transmission is None:
+            finished.append(uid)
+            _warn(ui, "A message could not be read and was removed.",
+                  "Ask your contact to send it again.")
             continue
 
-        # Get pad bytes
+        try:
+            check_format(transmission)
+        except LegacyMessageError as e:
+            finished.append(uid)
+            _warn(ui, *str(e).split("\n"))
+            continue
+        except TransmissionSizeError as e:
+            finished.append(uid)
+            _warn(ui, "A message in an unknown format was removed.", *str(e).split("\n"))
+            continue
+
+        pad_id = vault.token_table.get(token)
+        if pad_id is None:
+            finished.append(uid)
+            _warn(ui, "A message did not match any pad in this vault and",
+                  "was removed. It may be from an earlier vault.")
+            continue
+
         try:
             pad_bytes = lookup_receive_pad_v3(pad_id, vault)
-        except PadAlreadyUsedError as e:
-            if e.is_duplicate:
-                continue
-            print()
-            print("  WARNING: Pad already used. Possible replay.")
-            ui.press_enter()
+        except PadAlreadyUsedError:
+            finished.append(uid)     # already received (or our own) -- duplicate
             continue
         except Exception:
-            print()
-            print("  WARNING: Unknown pad. Message discarded.")
-            ui.press_enter()
+            finished.append(uid)
+            _warn(ui, "A message referred to an unknown pad and was removed.")
             continue
 
-        # Decrypt
         try:
-            msg = decrypt_message(transmission, pad_bytes)
-        except DecryptionError:
-            print()
-            print("  WARNING:")
-            print("  Transmission authentication failed.")
-            print("  The message was discarded.")
-            print("  Request retransmission from your correspondent.")
-            ui.press_enter()
+            msg = decrypt_message(transmission, pad_bytes, pad_id)
+        except MessageAuthenticationError as e:
+            finished.append(uid)
+            _warn(ui, *str(e).split("\n"))
             continue
         except Exception as e:
-            print(f"\n  WARNING: Could not decrypt: {e}")
-            ui.press_enter()
+            finished.append(uid)
+            _warn(ui, "A message could not be decrypted and was removed.",
+                  str(e).split("\n")[0], "Ask your contact to send it again.")
             continue
 
+        accepted.append((uid, pad_id, msg))
+
+    # Mark every accepted pad used and erased, then save ONCE before
+    # showing anything or deleting from Posteo.
+    if accepted:
+        for _, pad_id, _ in accepted:
+            confirm_pad_used(pad_id, vault)
+        try:
+            save_vault(vault, vault_path, session.passphrase, session.salt)
+        except VaultPersistError as e:
+            print(f"\n  ERROR: {e}")
+            print("  Your new messages are still on Posteo. Check mail again")
+            print("  once storage has been freed.")
+            ui.press_enter()
+            return
+
+    # Remove everything dealt with from Posteo. If this fails the
+    # messages are found again next time and skipped as duplicates.
+    try:
+        delete_messages(session.credentials, finished + [a[0] for a in accepted])
+    except (PosteoConnectionError, ReceiveError):
+        pass
+
+    if not accepted:
+        print("  No new messages.")
+        ui.press_enter()
+        return
+
+    accepted.sort(key=lambda a: a[2].get('sequence', 0))
+    print(f"  {len(accepted)} new message{'s' if len(accepted) > 1 else ''}.")
+
+    try:
+        expected_seq = get_recv_sequence(config_path) + 1
+    except Exception:
+        expected_seq = 1
+
+    for _, _, msg in accepted:
         recv_seq = msg.get('sequence', 0)
 
-        # Stale/replay check
-        if recv_seq > 0 and recv_seq < expected_seq:
-            print()
-            print("  WARNING:")
-            print("  Stale or replayed transmission detected.")
-            print(f"  Received #{recv_seq}  Expected #{expected_seq}")
-            print("  Transmission discarded.")
-            ui.press_enter()
-            continue
-
-        # Confirm pad used and save vault
-        confirm_pad_used(pad_id, vault)
-        save_vault(vault, vault_path, passphrase, salt)
-
-        # Gap warning
-        if recv_seq > expected_seq:
-            print()
-            print("  WARNING:")
-            print("  One or more transmissions may be missing.")
-            print(f"  Expected #{expected_seq}  Received #{recv_seq}")
-
-        update_recv_sequence(config_path, recv_seq)
-        expected_seq = recv_seq + 1
-
-        # Display
         print()
-        print("  Authenticated transmission received.")
+        print("  Authenticated message received.")
+        if recv_seq < expected_seq:
+            print(f"  (Arrived out of order: message #{recv_seq}.)")
+        elif recv_seq > expected_seq:
+            print(f"  Note: expected message #{expected_seq}, got #{recv_seq}.")
+            print("  A message may be missing, or your contact had a failed send.")
         ui.divider()
         print()
         for ln in msg.get('content', '').split("\n"):
@@ -495,3 +452,9 @@ def _check_mail(vault, vault_path, config_path, credentials, passphrase, salt, u
         print()
         ui.divider()
         ui.press_enter("Press Enter to clear message.")
+        expected_seq = max(expected_seq, recv_seq + 1)
+
+    try:
+        update_recv_sequence(config_path, expected_seq - 1)
+    except Exception:
+        pass   # only affects the "missing message" note next time

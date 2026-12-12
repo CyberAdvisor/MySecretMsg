@@ -15,6 +15,8 @@
 # ---------------------------------------------------------------------------
 # 2026-05-02  M.Lines   Initial version
 # 2026-05-08  M.Lines   v3.0:   APP_VERSION updated to 3.0
+# 2026-12-12  M.Lines   v4.0.0: message format 4 (one-time MAC, no pad ID in body);
+#                               file format 4 (per-save nonce); APP_NAME added
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -41,49 +43,70 @@ DURESS_PASSPHRASE = None
 # Pad parameters
 # ---------------------------------------------------------------------------
 
-PAD_SIZE        = 1024    # bytes per pad -- fits ~170 words of text
+PAD_SIZE        = 1024    # bytes per pad (992 cipher + 32 MAC key)
 PAD_COUNT       = 5000    # pads per vault
 PAD_ASSIGN_SIZE = 2500    # pads assigned to each party
 
 # ---------------------------------------------------------------------------
-# Wire format
+# Wire format (message format version 4)
 # Every message transmitted is exactly TRANSMISSION_SIZE bytes. Always.
-# No exceptions. An observer cannot determine message length from size.
+# An observer cannot determine message length from size.
 #
-# Layout:
-#   [BUNDLE_ID: 4 bytes plaintext] -- identifies which vault
-#   [PAD_ID:    4 bytes plaintext] -- identifies which pad within vault
-#   [PAYLOAD:   1024 bytes]        -- encrypted content
+# Each 1,024-byte pad is split in two:
+#   [CIPHER PART:  992 bytes] -- XORed with the payload (one-time pad)
+#   [MAC KEY:       32 bytes] -- one-time key for the message's HMAC tag
+#
+# Transmission layout:
+#   [FORMAT:     1 byte ]  -- MSG_FORMAT_VERSION, plaintext
+#   [BUNDLE_ID:  4 bytes]  -- identifies which vault, plaintext
+#   [PAYLOAD:  992 bytes]  -- encrypted content
+#   [TAG:       16 bytes]  -- HMAC-SHA256(mac_key, header + pad_id + payload)[:16]
+#
+# The pad ID is NOT carried in the message. The receiver finds the pad
+# from the HMAC-obfuscated subject token, so neither the subject nor the
+# body tells an observer which pad was used. (v3 sent the pad ID in clear
+# in the body, which defeated the subject obfuscation.)
 # ---------------------------------------------------------------------------
 
-BUNDLE_ID_BYTES   = 4
-PAD_ID_BYTES      = 4
-HEADER_SIZE       = BUNDLE_ID_BYTES + PAD_ID_BYTES   # 8 bytes total
+MSG_FORMAT_VERSION = 4
 
-TRANSMISSION_SIZE = HEADER_SIZE + PAD_SIZE           # 1032 bytes total
+BUNDLE_ID_BYTES   = 4
+PAD_ID_BYTES      = 4                                # used inside the MAC input only
+HEADER_SIZE       = 1 + BUNDLE_ID_BYTES              # 5 bytes: format + bundle ID
+
+MAC_KEY_SIZE      = 32                               # last 32 bytes of each pad
+MAC_TAG_SIZE      = 16                               # 128-bit tag
+PAD_CIPHER_SIZE   = PAD_SIZE - MAC_KEY_SIZE          # 992 bytes
+
+TRANSMISSION_SIZE = HEADER_SIZE + PAD_CIPHER_SIZE + MAC_TAG_SIZE   # 1013 bytes
+
+# Size of a v3 transmission, so a message from an older version can be
+# recognised and the user told what to do, instead of "tampered".
+LEGACY_V3_TRANSMISSION_SIZE = 1032
 
 # ---------------------------------------------------------------------------
 # Encrypted payload internal layout
-# The payload is exactly PAD_SIZE bytes after decryption.
+# The payload is exactly PAD_CIPHER_SIZE bytes before encryption.
 #
 # Layout:
 #   [TYPE:        1 byte ]  -- message type
-#   [SEQUENCE:    4 bytes]  -- per-contact send counter, starts at 1
-#   [CHECKSUM:    8 bytes]  -- SHA256[:8] of content, tamper detection
+#   [SEQUENCE:    4 bytes]  -- per-sender counter, starts at 1
 #   [CONTENT_LEN: 2 bytes]  -- actual content length in bytes
 #   [CONTENT:     variable] -- UTF-8 encoded message text
-#   [PADDING:     random  ] -- random bytes filling remainder to PAD_SIZE
+#   [PADDING:     random  ] -- random bytes filling remainder
+#
+# Integrity comes from the keyed MAC tag, not from a checksum inside
+# the payload (v3's unkeyed SHA-256 checksum let anyone who knew a
+# message's text replace it).
 # ---------------------------------------------------------------------------
 
 PAYLOAD_TYPE_OFFSET        = 0
 PAYLOAD_SEQUENCE_OFFSET    = 1
-PAYLOAD_CHECKSUM_OFFSET    = 5
-PAYLOAD_CONTENT_LEN_OFFSET = 13
-PAYLOAD_CONTENT_OFFSET     = 15
+PAYLOAD_CONTENT_LEN_OFFSET = 5
+PAYLOAD_CONTENT_OFFSET     = 7
 
-PAYLOAD_HEADER_SIZE = 15    # 1 + 4 + 8 + 2
-MAX_CONTENT_BYTES   = PAD_SIZE - PAYLOAD_HEADER_SIZE   # 1009 bytes
-                                                        # ~170 words
+PAYLOAD_HEADER_SIZE = 7     # 1 + 4 + 2
+MAX_CONTENT_BYTES   = PAD_CIPHER_SIZE - PAYLOAD_HEADER_SIZE   # 985 bytes
 
 # ---------------------------------------------------------------------------
 # Message types
@@ -96,26 +119,40 @@ TYPE_PADDING = 0x03   # dummy message -- discard silently
 KNOWN_TYPES  = {TYPE_POST, TYPE_REPLY, TYPE_PADDING}
 
 # ---------------------------------------------------------------------------
-# Vault file format
+# Vault file format (file format 4)
 #
-# Layout on disk (all values encrypted except SALT):
-#   [SALT:      32 bytes]  -- unencrypted, used to derive key
-#   [ENCRYPTED BLOCK:]
-#     [MAGIC:    8 bytes]  -- confirms correct passphrase on load
-#     [CHECKSUM: 32 bytes] -- SHA256 of pad data, confirms integrity
-#     [VERSION:  2 bytes]  -- vault format version
-#     [PAD_COUNT:4 bytes]  -- number of pads (always PAD_COUNT)
-#     [PAD_SIZE: 4 bytes]  -- bytes per pad (always PAD_SIZE)
-#     [BUNDLE_ID: 4 bytes] -- vault bundle ID
-#     [ASSIGN: 5000 bytes]  -- send pad assignment list
-#     [INDEX:  625 bytes]  -- used/unused bitmap, 1 bit per pad
-#     [FLAGS:   2 bytes]   -- feature flags (VAULT_FLAG_EPHEMERAL)
-#     [PAD_DATA: ~5MB]    -- the actual pad bytes
-#     [PAD_DATA: ~5MB]    -- the actual pad bytes
+# On disk:
+#   [FILE_TAG: 4 bytes]   -- b'MSM' + 0x04, marks the v4 file format
+#   [SALT:    32 bytes]   -- KDF salt, plaintext
+#   [NONCE:   16 bytes]   -- fresh random value for every save
+#   [MAC:     32 bytes]   -- HMAC-SHA256 over tag, salt, nonce, ciphertext
+#   [CIPHERTEXT]          -- the plaintext below, XORed with a keystream
+#
+# v3 files had no FILE_TAG and no NONCE ([SALT][MAC][CIPHERTEXT]), so
+# every save reused the same keystream. v4 reads them and rewrites them.
+#
+# Plaintext (layout unchanged from vault version 3):
+#   [MAGIC:        8 bytes]   confirms correct passphrase
+#   [CHECKSUM:    32 bytes]   SHA256 of pad data
+#   [VERSION:      2 bytes]   vault version (3 or 4)
+#   [PAD_COUNT:    4 bytes]
+#   [PAD_SIZE:     4 bytes]
+#   [BUNDLE_ID:    4 bytes]
+#   [ASSIGN:    5000 bytes]   2,500 uint16 send pad IDs
+#   [INDEX:      625 bytes]   used/unused bitmap, 1 bit per pad
+#   [FLAGS:        2 bytes]   feature flags (VAULT_FLAG_EPHEMERAL)
+#   [SUBJECT_KEY: 32 bytes]
+#   [TOKEN_TABLE: 40000 bytes]
+#   [PAD_DATA: 5,120,000 bytes]
 # ---------------------------------------------------------------------------
 
-VAULT_MAGIC         = b'LBVAULT2'   # 8 bytes, confirms correct passphrase
-VAULT_VERSION       = 3            # v3 adds SUBJECT_KEY field to header
+FILE_FORMAT_TAG     = b'MSM\x04'   # v4 encrypted-file marker (vault and credentials)
+FILE_NONCE_SIZE     = 16
+FILE_MAC_SIZE       = 32
+
+VAULT_MAGIC         = b'LBVAULT2'   # 8 bytes, confirms correct passphrase (legacy name, kept)
+VAULT_VERSION       = 4            # v4: same plaintext layout as v3, new file format
+SUPPORTED_VAULT_VERSIONS = (3, 4)
 SUBJECT_KEY_SIZE    = 32           # bytes for subject obfuscation HMAC key
 VAULT_SALT_SIZE     = 32
 VAULT_MAGIC_SIZE     = 8
@@ -126,8 +163,8 @@ VAULT_PADSIZE_SIZE   = 4
 VAULT_BUNDLE_ID_SIZE = 4                         # bundle ID
 VAULT_ASSIGN_SIZE    = PAD_ASSIGN_SIZE * 2        # assignment list:
                                                    # PAD_ASSIGN_SIZE uint16 values
-                                                   # values = 10000 bytes
-VAULT_INDEX_SIZE     = PAD_COUNT // 8             # 1250 bytes
+                                                   # = 5000 bytes
+VAULT_INDEX_SIZE     = PAD_COUNT // 8             # 625 bytes
 VAULT_FLAGS_SIZE     = 2                          # uint16 feature flags
 VAULT_PAD_DATA_SIZE  = PAD_COUNT * PAD_SIZE
 
@@ -159,12 +196,11 @@ KDF_TRANSFER_ITERATIONS = 2000000  # transfer vault -- one-time cost
 KDF_KEY_SIZE            = 32       # 256-bit key
 
 # ---------------------------------------------------------------------------
-# Config file
-# Stored unencrypted -- contains only the KDF salt and
-# failed attempt tracking. No sensitive data.
+# App identity
 # ---------------------------------------------------------------------------
 
-APP_VERSION          = '3.3.0'
+APP_NAME             = 'My Secret Message'
+APP_VERSION          = '4.0.0'
 
 DISCLAIMER_TEXT = (
     "This project is an experimental proof of concept and is provided "
@@ -178,6 +214,12 @@ DISCLAIMER_TEXT = (
     "and accepts all risks associated with its use."
 )
 
+
+# ---------------------------------------------------------------------------
+# Config file
+# Stored unencrypted -- contains only the KDF salt, counters and
+# failed attempt tracking. No sensitive data.
+# ---------------------------------------------------------------------------
 
 CONFIG_VERSION          = 1
 CONFIG_SALT_SIZE        = VAULT_SALT_SIZE
@@ -212,7 +254,7 @@ TRANSFER_MAGIC = b'LBTRANS2'   # distinguishes transfer from personal vault
 
 # ---------------------------------------------------------------------------
 # Wordlist for transfer passphrase generation
-# Four words chosen randomly from this list.
+# Six words chosen randomly from this list (~56.7 bits).
 # Words are short, common, and unambiguous when spoken aloud.
 # ---------------------------------------------------------------------------
 
@@ -329,7 +371,6 @@ assert len(WORDLIST) >= 256, (
 # ---------------------------------------------------------------------------
 # Platform detection
 # Used to set the data directory path.
-# 2026-05-09  M.Lines   v3.1.0: APP_VERSION updated to 3.1.0; v3.1.0 baseline release
 # ---------------------------------------------------------------------------
 
 def is_pythonista() -> bool:

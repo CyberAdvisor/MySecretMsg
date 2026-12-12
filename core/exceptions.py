@@ -14,7 +14,10 @@
 # Date        Author    Description
 # ---------------------------------------------------------------------------
 # 2026-05-02  M.Lines   Initial version
+# 2026-12-12  M.Lines   v4.0.0: MessageAuthenticationError, LegacyMessageError
 # ---------------------------------------------------------------------------
+# LetterboxError keeps the app's original name: it is an internal
+# identifier that users never see.
 
 
 # ---------------------------------------------------------------------------
@@ -23,7 +26,7 @@
 
 class LetterboxError(Exception):
     """
-    Base class for all Letterbox exceptions.
+    Base class for all app exceptions.
     Never raised directly -- always a subclass.
     """
 
@@ -82,7 +85,7 @@ class VaultVersionError(VaultError):
     """
     Raised when a vault file reports a version number
     this client does not understand. The user needs
-    to update Letterbox.
+    to update the app.
     """
 
 class VaultRollbackError(VaultError):
@@ -91,8 +94,8 @@ class VaultRollbackError(VaultError):
     higher than the number of used send pads in the vault index.
     This indicates the vault was restored from a backup that
     predates some sends, which risks pad reuse.
-    This is the most serious vault error -- the app blocks
-    all access and requires a reset.
+    The app blocks sending (receiving still works) and tells
+    the user to generate and exchange a new vault.
     """
 
 class VaultPersistError(VaultError):
@@ -244,6 +247,20 @@ class SendError(TransportError):
 
 class DecryptionError(LetterboxError):
     """Message authentication or decryption failed."""
+
+class MessageAuthenticationError(DecryptionError):
+    """
+    Raised when a received message's MAC tag does not verify.
+    The message was tampered with, forged, or damaged in transit.
+    Nothing from it is shown. The user is told to ask for a resend.
+    """
+
+class LegacyMessageError(DecryptionError):
+    """
+    Raised when a received message is in the v3 (pre-4.0) format.
+    v4 refuses these: v3 messages carry no real authentication.
+    The user is told to ask their contact to update and resend.
+    """
 
 
 class ReceiveError(TransportError):

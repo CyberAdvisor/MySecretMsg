@@ -2,19 +2,19 @@
 #
 # Random byte generation for security-critical operations.
 #
-# This is the single point where randomness enters the system.
+# This is the main point where randomness enters the system.
 # All pad generation, salt generation, and bundle ID generation
-# goes through here. Nothing else in the codebase calls os.urandom
-# directly -- they all call these functions.
+# goes through here. The only other sources are os.urandom used
+# directly to overwrite data (pad erasure, wipe) and the secrets
+# module (pad assignment shuffle), which also reads os.urandom.
+# The random module is never used.
 #
 # Centralising randomness here makes it easy to audit: one file,
 # one function, one place to verify that the correct source is used.
 #
-# os.urandom() is used throughout. On all supported platforms:
-#   macOS:  /dev/urandom via the kernel CSPRNG
-#   iOS:    SecRandomCopyBytes via the Secure Enclave
-#
-# Both are cryptographically secure. Neither is a PRNG.
+# os.urandom() is used throughout. On all supported platforms it reads
+# the operating system's cryptographically secure generator (the kernel
+# CSPRNG on macOS and iPadOS).
 # The random module from Python's stdlib is NOT used here --
 # it is a PRNG seeded from os.urandom and is not suitable
 # for cryptographic key material.
@@ -27,6 +27,7 @@
 # ---------------------------------------------------------------------------
 # 2026-05-02  M.Lines   Initial version
 # 2026-05-09  M.Lines   v3.1.0: generate_subject_key added for v3
+# 2026-12-12  M.Lines   v4.0.0: comments corrected (no Secure Enclave claim)
 # ---------------------------------------------------------------------------
 
 import os
@@ -43,8 +44,8 @@ def random_bytes(n: int) -> bytes:
     """
     Return n cryptographically random bytes.
 
-    Uses os.urandom() which on macOS and iOS draws from the
-    operating system's cryptographic random source.
+    Uses os.urandom(), the operating system's cryptographic
+    random source.
 
     This function is the only place in the codebase where
     random bytes are generated. All other modules call this.

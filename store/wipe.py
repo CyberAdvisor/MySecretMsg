@@ -8,7 +8,8 @@
 # Date        Author    Description
 # ---------------------------------------------------------------------------
 # 2026-05-10  M.Lines   Initial version. Multi-pass random overwrite
-#                       and deletion of all Letterbox data files.
+#                       and deletion of all data files.
+# 2026-12-12  M.Lines   v4.0.0: also wipes the transfer file and temp files
 # ---------------------------------------------------------------------------
 
 import os
@@ -24,8 +25,17 @@ OVERWRITE_PASSES = 3
 _WIPE_TARGETS = [
     "vault.dat",
     "credentials.dat",
-    "history.db",
-    "config.dat",
+    "history.db",               # legacy (pre-v3), wiped if present
+    "letterbox_transfer.txt",   # transfer file (legacy name, kept)
+    # Temporary files left if the app stopped part-way through a save
+    "vault.tmp",
+    "credentials.tmp",
+    "config.tmp",
+    "letterbox_transfer.tmp",
+    "transfer_vault.out",
+    "transfer_vault.tmp",
+    "transfer_incoming.tmp",
+    "config.dat",               # last: its absence marks a fresh install
 ]
 
 
@@ -59,9 +69,9 @@ def _secure_delete(path: Path) -> None:
 
 def wipe_all_data(data_dir: Path) -> None:
     """
-    Multi-pass random overwrite and delete all Letterbox data files.
+    Multi-pass random overwrite and delete all of the app's data files.
 
-    Targets: vault.dat, credentials.dat, history.db, config.dat
+    Targets: _WIPE_TARGETS (data files, the transfer file, temp files)
 
     Silent -- raises no exceptions. All user-facing messaging is
     the caller's responsibility.
