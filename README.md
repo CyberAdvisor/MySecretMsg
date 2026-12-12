@@ -129,16 +129,37 @@ Each 1,024-byte pad provides 992 bytes for the one-time pad and a 32-byte one-ti
 
 ---
 
-## Upgrading from 3.x
+## Upgrading from Letterbox 3.x to 4.0
 
-Version 4 changes the message format, so **both of you must update before your next message**:
+Version 4 changes the message format, so **both of you must update before either of you sends another message**. Your vault, Posteo details and passphrase all carry over. You don't need to exchange a new vault.
 
-- Your existing vault carries over. You don't need to exchange a new one.
-- On first unlock, version 4 converts your vault and Posteo details to the new file format automatically.
+### What changes
+
 - A message sent by version 3 can't be read by version 4. You'll see "This message was sent by an older version (3.x)", meaning your contact still needs to update and send it again.
 - Version 3 can't read messages from version 4. A contact still on version 3 won't receive them.
+- Your data stays where it is (`Pythonista 3 / Documents / letterbox /`). Version 4 converts it to the new file format the first time you unlock.
 
-See [INSTALL.md](INSTALL.md#updating) for the steps.
+### Steps (each of you)
+
+1. **Agree a time with your contact.** Before updating, both open option 3 in version 3 and choose **Check Mail**, so no message is left waiting.
+2. **Note any duress passphrase.** If you set `DURESS_PASSPHRASE` in the old `core/constants.py`, write it down so you can copy it into the new version.
+3. **Get version 4.** Download `MySecretMsg_v4.0.0.zip` from the [latest release](https://github.com/CyberAdvisor/MySecretMsg/releases/latest) and extract it.
+4. **Install it.** Put the `MySecretMsg_v4.0.0` folder in `This iPad / Pythonista 3 /`, the same way you installed version 3 (see [INSTALL.md](INSTALL.md), Steps 2–4). **Don't delete or move** the `Documents / letterbox /` data folder.
+5. **Copy your duress passphrase** into the new `core/constants.py`, if you had one.
+6. **Run `main.py` from the new folder.** Choose **[3] Send / Receive Messages** and enter your usual passphrase. The app shows "Updating your files to the version 4 format..." then "Done." This only happens once.
+7. **Check it works.** The send and receive pad counts should be the same as before. Once you have both updated, send each other a short test message.
+8. **Delete the old version 3 folder** (the old `letterbox_vX.Y.Z` script folder, not the `Documents / letterbox /` data folder).
+9. **Recommended:** leave Pythonista out of iCloud Backup ([INSTALL.md](INSTALL.md), Step 6).
+
+### If something looks wrong
+
+| What you see | What it means | What to do |
+|---|---|---|
+| "This message was sent by an older version (3.x)…" | Your contact hasn't updated yet | Ask them to update, then send the message again |
+| "Your vault is locked with a different passphrase from your Posteo details" | You changed your passphrase with option 1 in version 3, which left the vault on the old one | Enter the other passphrase (usually the earlier one) when asked for "Vault passphrase". The app then switches the vault to your current passphrase |
+| "VAULT OUT OF DATE" and sending is blocked | Your vault file is an older copy than the app's record of sent messages, for example restored from a backup | You can still receive. To send again, generate a new vault (option 2) and exchange it with your contact |
+| "The vault could not be saved…" during the update | There isn't enough free space on the iPad | Free some space and unlock again. Your files are unchanged until the update succeeds |
+| Your contact doesn't receive your messages | They're still on version 3 | Ask them to update. Messages already sent are waiting on Posteo and arrive once they update |
 
 ---
 
